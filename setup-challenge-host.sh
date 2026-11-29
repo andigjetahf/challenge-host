@@ -38,6 +38,7 @@ ufw default allow outgoing
 ufw allow 80/tcp comment 'Traefik HTTP Ingress'
 ufw allow 443/tcp comment 'Traefik HTTPS Ingress'
 ufw allow 22/tcp comment 'SSH Access'
+ufw allow 20000:29999/tcp comment 'Direct Docker CTF Challenge Ports'
 
 # Allow Docker API (port 2375) and Orchestrator API (port 5050) ONLY from VM 3 (Core Backend)
 ufw allow from "$CORE_BACKEND_IP" to any port 2375 proto tcp comment 'Docker API from VM 3'

@@ -1,4 +1,5 @@
 import Docker from 'dockerode';
+import * as net from 'net';
 
 export interface DockerSpawnOptions {
   image: string;
@@ -9,13 +10,64 @@ export interface DockerSpawnOptions {
   traefikNetwork: string;
   cpuQuota?: number;
   memoryLimitMB?: number;
+  hostIp?: string;
 }
 
 export class DockerService {
   private docker: Docker;
+  private hostIp: string;
 
   constructor(socketPath = '/var/run/docker.sock') {
     this.docker = new Docker({ socketPath });
+    this.hostIp = (process.env.VM5_HOST_IP || '192.168.200.15').trim();
+  }
+
+  /**
+   * Collect TCP ports already published by existing Docker containers on VM5.
+   */
+  private async getUsedDockerPorts(): Promise<Set<number>> {
+    const used = new Set<number>([80, 443, 2375, 5050, 8080]);
+    try {
+      const containers = await this.docker.listContainers({ all: true });
+      for (const c of containers) {
+        if (Array.isArray(c.Ports)) {
+          for (const p of c.Ports) {
+            if (typeof p.PublicPort === 'number') {
+              used.add(p.PublicPort);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return used;
+  }
+
+  /**
+   * Find a free TCP port on the host in the given range, avoiding existing Docker bindings.
+   */
+  private async findFreePort(start = 20000, end = 29999): Promise<number> {
+    const usedDockerPorts = await this.getUsedDockerPorts();
+
+    for (let i = 0; i < 60; i++) {
+      const port = Math.floor(Math.random() * (end - start + 1)) + start;
+      if (usedDockerPorts.has(port)) continue;
+
+      const freeInContainer = await new Promise<boolean>((resolve) => {
+        const srv = net.createServer();
+        srv.once('error', () => resolve(false));
+        srv.once('listening', () => srv.close(() => resolve(true)));
+        srv.listen(port, '0.0.0.0');
+      });
+      if (freeInContainer) return port;
+    }
+
+    let candidate = start;
+    while (usedDockerPorts.has(candidate) && candidate < end) {
+      candidate++;
+    }
+    return candidate;
   }
 
   async ensureImage(image: string): Promise<void> {
@@ -30,9 +82,17 @@ export class DockerService {
     });
   }
 
-  async spawnContainer(opts: DockerSpawnOptions): Promise<{ containerId: string; hostUrl: string }> {
+  /**
+   * Spawn a Docker container and expose it directly on a random host port (http://<hostIp>:<hostPort>)
+   * so students can reach it immediately without DNS (*.ctf.local).
+   */
+  async spawnContainer(opts: DockerSpawnOptions): Promise<{
+    containerId: string;
+    hostUrl: string;
+    hostPort: number;
+  }> {
     const { image, containerName, internalPort, subdomain, ctfDomain, traefikNetwork } = opts;
-    const hostUrl = `http://${subdomain}.${ctfDomain}`;
+    const resolvedHostIp = opts.hostIp || this.hostIp;
 
     try {
       await this.docker.getImage(image).inspect();
@@ -40,6 +100,11 @@ export class DockerService {
       console.log(`[DockerService] Pulling image ${image}...`);
       await this.ensureImage(image);
     }
+
+    const hostPort = await this.findFreePort(20000, 29999);
+    console.log(
+      `[DockerService] Spawning ${containerName} -> ${resolvedHostIp}:${hostPort} (container port ${internalPort})`
+    );
 
     const labels: Record<string, string> = {
       'traefik.enable': 'true',
@@ -53,10 +118,16 @@ export class DockerService {
       Image: image,
       name: containerName,
       Labels: labels,
+      ExposedPorts: {
+        [`${internalPort}/tcp`]: {},
+      },
       HostConfig: {
         RestartPolicy: { Name: 'unless-stopped' },
         Memory: (opts.memoryLimitMB || 512) * 1024 * 1024,
         CpuQuota: opts.cpuQuota || 50000,
+        PortBindings: {
+          [`${internalPort}/tcp`]: [{ HostIp: '0.0.0.0', HostPort: String(hostPort) }],
+        },
         NetworkMode: traefikNetwork,
       },
       NetworkingConfig: {
@@ -68,7 +139,9 @@ export class DockerService {
 
     await container.start();
     const info = await container.inspect();
-    return { containerId: info.Id, hostUrl };
+    const hostUrl = `http://${resolvedHostIp}:${hostPort}`;
+
+    return { containerId: info.Id, hostUrl, hostPort };
   }
 
   async destroyContainer(containerIdOrName: string): Promise<void> {
@@ -76,7 +149,7 @@ export class DockerService {
       const container = this.docker.getContainer(containerIdOrName);
       try {
         await container.stop({ t: 5 });
-      } catch (e) {
+      } catch {
         // already stopped
       }
       await container.remove({ force: true });

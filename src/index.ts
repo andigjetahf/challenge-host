@@ -21,7 +21,7 @@ const proxmox = new ProxmoxService({
   password: process.env.PROXMOX_PASSWORD,
   defaultNode: process.env.PROXMOX_DEFAULT_NODE || 'pms1',
   defaultStorage: process.env.PROXMOX_DEFAULT_STORAGE || 'TrueNas',
-  defaultBridge: process.env.PROXMOX_DEFAULT_BRIDGE || 'vmbr0',
+  defaultBridge: process.env.PROXMOX_DEFAULT_BRIDGE || 'localnetwork',
 });
 
 // Docker Service Instance
@@ -69,8 +69,23 @@ function buildConnectionEndpoints(params: {
   };
 }
 
-app.get('/health', (_req: Request, res: Response) => {
-  res.status(200).json({ status: 'ok', service: 'challenge-host-orchestrator' });
+app.get('/health', async (_req: Request, res: Response) => {
+  const diag = await proxmox.getDiagnosticStatus();
+  res.status(200).json({
+    status: 'ok',
+    service: 'challenge-host-orchestrator',
+    proxmoxConnected: diag.connected,
+    authMode: diag.authMode,
+    proxmoxError: diag.error,
+  });
+});
+
+/**
+ * Diagnostic endpoint to inspect live Proxmox connectivity, auth mode, nodes & any API errors
+ */
+app.get('/api/diagnostic', async (_req: Request, res: Response) => {
+  const diag = await proxmox.getDiagnosticStatus();
+  res.status(diag.connected ? 200 : 502).json(diag);
 });
 
 /**
@@ -78,23 +93,27 @@ app.get('/health', (_req: Request, res: Response) => {
  */
 app.get('/api/nodes', async (_req: Request, res: Response) => {
   try {
-    const nodes = await proxmox.getClusterNodes();
+    const nodes = await proxmox.getClusterNodes(true);
     res.status(200).json(nodes);
   } catch (err: any) {
-    res.status(500).json({ error: 'Failed to fetch cluster nodes', details: err?.message });
+    res.status(502).json({ error: 'Failed to fetch cluster nodes from Proxmox', details: err?.message });
   }
 });
 
 /**
- * Get detailed Proxmox Cluster Node Metrics (CPU %, Free RAM, Disk, Active Guests)
- * Used by Core-Backend's placement engine to pre-determine best node per user
+ * Get detailed Proxmox Cluster Node Metrics (CPU %, Free RAM, Disk, Active Guests).
+ * Returns 502 when Proxmox API is unreachable/unauthenticated instead of faking 0% / 16GB data.
  */
 app.get('/api/nodes/metrics', async (_req: Request, res: Response) => {
   try {
     const metrics = await proxmox.getClusterNodeMetrics();
     res.status(200).json(metrics);
   } catch (err: any) {
-    res.status(500).json({ error: 'Failed to fetch cluster node metrics', details: err?.message });
+    res.status(502).json({
+      error: 'Failed to fetch live Proxmox cluster metrics',
+      details: err?.message,
+      authMode: proxmox.getAuthModeLabel(),
+    });
   }
 });
 
@@ -124,7 +143,10 @@ app.get('/api/storages', async (_req: Request, res: Response) => {
 
 /**
  * Main Provisioning Endpoint:
- * ChallengeHoste provisions instances in Proxmox VE (pms1, pms2, pms3) or Docker!
+ * ChallengeHoste provisions instances strictly according to challenge.runtimeType:
+ * - PROXMOX_CT -> Proxmox LXC Container (never silently downgraded to Docker)
+ * - PROXMOX_VM -> Proxmox QEMU VM (never silently downgraded to Docker)
+ * - DOCKER -> Docker container exposed via direct VM5 IP:hostPort
  */
 app.post('/api/provision', async (req: Request, res: Response) => {
   try {
@@ -145,127 +167,88 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     const containerName = `ctf-${rawSubdomain}`;
 
     console.log(
-      `[ChallengeHoste] Provisioning request for ${username} (Runtime: ${runtimeType}, TargetNode: ${targetNode}, Template: ${templateId})...`
+      `[ChallengeHoste] Provisioning request for ${username} (Runtime: ${runtimeType}, TargetNode: ${targetNode}, Template: ${templateId}, AuthMode: ${proxmox.getAuthModeLabel()})...`
     );
 
     // ==========================================
     // 1. PROXMOX LXC CONTAINER PROVISIONING
     // ==========================================
     if (runtimeType === 'PROXMOX_CT') {
-      try {
-        const result = await proxmox.provisionLxc(targetNode, templateId, containerName, {
-          cores: challenge.cpuCores || 1,
-          memoryMB: challenge.ramMB || 1024,
-          diskGB: challenge.diskGB || 8,
-          storagePool: challenge.storagePool || 'local-lvm',
-          sourceNode: challenge.templateNode || undefined,
-        });
+      const result = await proxmox.provisionLxc(targetNode, templateId, containerName, {
+        cores: challenge.cpuCores || 1,
+        memoryMB: challenge.ramMB || 1024,
+        diskGB: challenge.diskGB || 8,
+        storagePool: challenge.storagePool || 'local-lvm',
+        sourceNode: challenge.templateNode || undefined,
+      });
 
-        const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 3000);
-        const { hostUrl, connectionUrl } = buildConnectionEndpoints({
-          connectionType: challenge.connectionType,
-          ipAddress: result.ipAddress,
-          internalPort,
-          subdomain: rawSubdomain,
-          targetNode: result.node,
-        });
+      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 3000);
+      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
+        connectionType: challenge.connectionType,
+        ipAddress: result.ipAddress,
+        internalPort,
+        subdomain: rawSubdomain,
+        targetNode: result.node,
+      });
 
-        res.status(200).json({
-          success: true,
-          runtimeType: 'PROXMOX_CT',
-          vmid: result.vmid,
-          proxmoxNode: result.node,
-          ipAddress: result.ipAddress || null,
-          hostUrl,
-          connectionUrl,
-          containerId: `ct-${result.node}-${result.vmid}`,
-          containerName,
-          subdomain: rawSubdomain,
-          internalPort,
-        });
-        return;
-      } catch (proxmoxErr: any) {
-        const isAuthOrConfig =
-          proxmoxErr?.response?.status === 401 ||
-          proxmoxErr?.response?.status === 403 ||
-          proxmoxErr?.message?.includes('authentication') ||
-          proxmoxErr?.message?.includes('401') ||
-          proxmoxErr?.message?.includes('403') ||
-          proxmoxErr?.message?.includes('ECONNREFUSED') ||
-          proxmoxErr?.message?.includes('ETIMEDOUT');
-
-        if (isAuthOrConfig && challenge.dockerImage) {
-          console.warn(
-            `[ChallengeHoste] PROXMOX_CT provisioning failed (${proxmoxErr?.message}) — Proxmox not reachable/authenticated. Falling back to Docker...`
-          );
-          // Fall through to Docker block below
-        } else {
-          throw proxmoxErr;
-        }
-      }
+      res.status(200).json({
+        success: true,
+        runtimeType: 'PROXMOX_CT',
+        vmid: result.vmid,
+        proxmoxNode: result.node,
+        ipAddress: result.ipAddress || null,
+        hostUrl,
+        connectionUrl,
+        containerId: `ct-${result.node}-${result.vmid}`,
+        containerName,
+        subdomain: rawSubdomain,
+        internalPort,
+      });
+      return;
     }
 
     // ==========================================
     // 2. PROXMOX QEMU VM PROVISIONING
     // ==========================================
     if (runtimeType === 'PROXMOX_VM') {
-      try {
-        const result = await proxmox.provisionVm(targetNode, templateId, containerName, {
-          cores: challenge.cpuCores || 2,
-          memoryMB: challenge.ramMB || 2048,
-          diskGB: challenge.diskGB || 20,
-          storagePool: challenge.storagePool || 'local-lvm',
-          sourceNode: challenge.templateNode || undefined,
-        });
+      const result = await proxmox.provisionVm(targetNode, templateId, containerName, {
+        cores: challenge.cpuCores || 2,
+        memoryMB: challenge.ramMB || 2048,
+        diskGB: challenge.diskGB || 20,
+        storagePool: challenge.storagePool || 'local-lvm',
+        sourceNode: challenge.templateNode || undefined,
+      });
 
-        const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 80);
-        const { hostUrl, connectionUrl } = buildConnectionEndpoints({
-          connectionType: challenge.connectionType,
-          ipAddress: result.ipAddress,
-          internalPort,
-          subdomain: rawSubdomain,
-          targetNode: result.node,
-        });
+      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 80);
+      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
+        connectionType: challenge.connectionType,
+        ipAddress: result.ipAddress,
+        internalPort,
+        subdomain: rawSubdomain,
+        targetNode: result.node,
+      });
 
-        res.status(200).json({
-          success: true,
-          runtimeType: 'PROXMOX_VM',
-          vmid: result.vmid,
-          proxmoxNode: result.node,
-          ipAddress: result.ipAddress || null,
-          hostUrl,
-          connectionUrl,
-          containerId: `vm-${result.node}-${result.vmid}`,
-          containerName,
-          subdomain: rawSubdomain,
-          internalPort,
-        });
-        return;
-      } catch (proxmoxErr: any) {
-        const isAuthOrConfig =
-          proxmoxErr?.response?.status === 401 ||
-          proxmoxErr?.response?.status === 403 ||
-          proxmoxErr?.message?.includes('401') ||
-          proxmoxErr?.message?.includes('403') ||
-          proxmoxErr?.message?.includes('ECONNREFUSED') ||
-          proxmoxErr?.message?.includes('ETIMEDOUT');
-
-        if (isAuthOrConfig && challenge.dockerImage) {
-          console.warn(
-            `[ChallengeHoste] PROXMOX_VM provisioning failed (${proxmoxErr?.message}) — Falling back to Docker...`
-          );
-          // Fall through to Docker block below
-        } else {
-          throw proxmoxErr;
-        }
-      }
+      res.status(200).json({
+        success: true,
+        runtimeType: 'PROXMOX_VM',
+        vmid: result.vmid,
+        proxmoxNode: result.node,
+        ipAddress: result.ipAddress || null,
+        hostUrl,
+        connectionUrl,
+        containerId: `vm-${result.node}-${result.vmid}`,
+        containerName,
+        subdomain: rawSubdomain,
+        internalPort,
+      });
+      return;
     }
 
     // ==========================================
-    // 3. DOCKER PROVISIONING
-    // (also used as fallback when PROXMOX_CT/VM auth fails and dockerImage is set)
+    // 3. DOCKER PROVISIONING (Direct host IP:port — no DNS needed)
     // ==========================================
     const internalPort = challenge.internalPort || 3000;
+    const vm5Ip = (process.env.VM5_HOST_IP || '192.168.200.15').trim();
     const dockerResult = await docker.spawnContainer({
       image: challenge.dockerImage || 'bkimminich/juice-shop:v16.0.0',
       containerName,
@@ -275,6 +258,7 @@ app.post('/api/provision', async (req: Request, res: Response) => {
       traefikNetwork,
       memoryLimitMB: challenge.ramMB || 512,
       cpuQuota: (challenge.cpuCores || 1) * 50000,
+      hostIp: vm5Ip,
     });
 
     res.status(200).json({
@@ -282,19 +266,24 @@ app.post('/api/provision', async (req: Request, res: Response) => {
       runtimeType: 'DOCKER',
       vmid: null,
       proxmoxNode: null,
-      ipAddress: '192.168.200.15',
+      ipAddress: vm5Ip,
       hostUrl: dockerResult.hostUrl,
       connectionUrl: dockerResult.hostUrl,
       containerId: dockerResult.containerId,
       containerName,
       subdomain: rawSubdomain,
-      internalPort,
+      internalPort: dockerResult.hostPort,
     });
   } catch (err: any) {
-    console.error('[ChallengeHoste] Provisioning error:', err?.message || err);
+    const rawDetail =
+      err?.response?.data?.errors
+        ? JSON.stringify(err.response.data.errors)
+        : err?.response?.data || err?.message || String(err);
+    console.error('[ChallengeHoste] Provisioning error:', rawDetail);
     res.status(500).json({
       error: 'Provisioning failed on ChallengeHoste / Proxmox',
-      details: err?.response?.data || err?.message || String(err),
+      details: typeof rawDetail === 'string' ? rawDetail : JSON.stringify(rawDetail),
+      authMode: proxmox.getAuthModeLabel(),
     });
   }
 });
@@ -328,4 +317,18 @@ app.post('/api/deprovision', async (req: Request, res: Response) => {
 
 app.listen(PORT, () => {
   console.log(`🚀 [ChallengeHoste Orchestrator] Running on port ${PORT}`);
+  proxmox
+    .getDiagnosticStatus()
+    .then((diag) => {
+      if (diag.connected) {
+        console.log(
+          `✅ [ChallengeHoste] Proxmox VE connected (${diag.baseUrl}, auth=${diag.authMode}, nodes=[${diag.nodes.join(', ')}])`
+        );
+      } else {
+        console.error(
+          `❌ [ChallengeHoste] Proxmox VE NOT connected (${diag.baseUrl}, auth=${diag.authMode}): ${diag.error}`
+        );
+      }
+    })
+    .catch(() => null);
 });
