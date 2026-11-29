@@ -34,6 +34,13 @@ export class DockerService {
     const { image, containerName, internalPort, subdomain, ctfDomain, traefikNetwork } = opts;
     const hostUrl = `http://${subdomain}.${ctfDomain}`;
 
+    try {
+      await this.docker.getImage(image).inspect();
+    } catch {
+      console.log(`[DockerService] Pulling image ${image}...`);
+      await this.ensureImage(image);
+    }
+
     const labels: Record<string, string> = {
       'traefik.enable': 'true',
       [`traefik.http.routers.${containerName}.rule`]: `Host(\`${subdomain}.${ctfDomain}\`)`,

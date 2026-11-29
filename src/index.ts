@@ -30,6 +30,45 @@ const docker = new DockerService(process.env.DOCKER_SOCKET || '/var/run/docker.s
 const ctfDomain = process.env.CTF_DOMAIN || 'ctf.local';
 const traefikNetwork = process.env.TRAEFIK_NETWORK || 'traefik_net';
 
+function buildConnectionEndpoints(params: {
+  connectionType?: string;
+  ipAddress?: string;
+  internalPort: number;
+  subdomain: string;
+  targetNode: string;
+}): { hostUrl: string; connectionUrl: string } {
+  const { connectionType, ipAddress, internalPort, subdomain, targetNode } = params;
+  const targetHost = ipAddress || `${targetNode}.${ctfDomain}`;
+  const mode = (connectionType || 'HTTP').toUpperCase();
+
+  if (mode === 'SSH') {
+    const sshCmd =
+      internalPort && internalPort !== 22
+        ? `ssh student@${targetHost} -p ${internalPort}`
+        : `ssh student@${targetHost}`;
+    return {
+      hostUrl: `ssh://${targetHost}:${internalPort || 22}`,
+      connectionUrl: sshCmd,
+    };
+  }
+
+  if (mode === 'TCP') {
+    return {
+      hostUrl: `tcp://${targetHost}:${internalPort}`,
+      connectionUrl: `nc ${targetHost} ${internalPort}`,
+    };
+  }
+
+  // Default: HTTP (Web)
+  const webUrl = ipAddress
+    ? `http://${ipAddress}:${internalPort}`
+    : `http://${subdomain}.${ctfDomain}`;
+  return {
+    hostUrl: webUrl,
+    connectionUrl: webUrl,
+  };
+}
+
 app.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({ status: 'ok', service: 'challenge-host-orchestrator' });
 });
@@ -43,6 +82,19 @@ app.get('/api/nodes', async (_req: Request, res: Response) => {
     res.status(200).json(nodes);
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to fetch cluster nodes', details: err?.message });
+  }
+});
+
+/**
+ * Get detailed Proxmox Cluster Node Metrics (CPU %, Free RAM, Disk, Active Guests)
+ * Used by Core-Backend's placement engine to pre-determine best node per user
+ */
+app.get('/api/nodes/metrics', async (_req: Request, res: Response) => {
+  try {
+    const metrics = await proxmox.getClusterNodeMetrics();
+    res.status(200).json(metrics);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch cluster node metrics', details: err?.message });
   }
 });
 
@@ -72,11 +124,11 @@ app.get('/api/storages', async (_req: Request, res: Response) => {
 
 /**
  * Main Provisioning Endpoint:
- * ChallengeHoste is responsible for provisioning instances in Proxmox or Docker!
+ * ChallengeHoste provisions instances in Proxmox VE (pms1, pms2, pms3) or Docker!
  */
 app.post('/api/provision', async (req: Request, res: Response) => {
   try {
-    const { userId, username, challenge } = req.body;
+    const { username, challenge } = req.body;
 
     if (!challenge) {
       res.status(400).json({ error: 'Missing challenge specification' });
@@ -86,42 +138,36 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     const runtimeType = challenge.runtimeType || 'PROXMOX_CT';
     const targetNode = challenge.proxmoxNode || process.env.PROXMOX_DEFAULT_NODE || 'pms1';
     const templateId = challenge.templateId ? parseInt(challenge.templateId, 10) : 101;
-    // Add random 4-char suffix so recreations or parallel runs never collide on subdomain/containerName
     const randomSuffix = Math.random().toString(36).substring(2, 6);
     const rawSubdomain = `${username || 'user'}-${(challenge.slug || challenge.id).slice(0, 8)}-${randomSuffix}`
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, '-');
     const containerName = `ctf-${rawSubdomain}`;
 
-    console.log(`[ChallengeHoste] Provisioning request for ${username} (Runtime: ${runtimeType}, Node: ${targetNode})...`);
+    console.log(
+      `[ChallengeHoste] Provisioning request for ${username} (Runtime: ${runtimeType}, TargetNode: ${targetNode}, Template: ${templateId})...`
+    );
 
     // ==========================================
     // 1. PROXMOX LXC CONTAINER PROVISIONING
     // ==========================================
     if (runtimeType === 'PROXMOX_CT') {
-      const result = await proxmox.provisionLxc(
-        targetNode,
-        templateId,
-        containerName,
-        {
-          cores: challenge.cpuCores || 1,
-          memoryMB: challenge.ramMB || 1024,
-          diskGB: challenge.diskGB || 8,
-          storagePool: challenge.storagePool || 'local-lvm',
-        }
-      );
+      const result = await proxmox.provisionLxc(targetNode, templateId, containerName, {
+        cores: challenge.cpuCores || 1,
+        memoryMB: challenge.ramMB || 1024,
+        diskGB: challenge.diskGB || 8,
+        storagePool: challenge.storagePool || 'local-lvm',
+        sourceNode: challenge.templateNode || undefined,
+      });
 
-      const internalPort = challenge.internalPort || 3000;
-      const targetIp = result.ipAddress || `${targetNode}.ctf.local`;
-      const isHttp = challenge.connectionType !== 'SSH' && challenge.connectionType !== 'TCP';
-
-      const hostUrl = isHttp
-        ? (result.ipAddress ? `http://${result.ipAddress}:${internalPort}` : `http://${rawSubdomain}.${ctfDomain}`)
-        : `ssh student@${targetIp}`;
-
-      const connectionUrl = challenge.connectionType === 'SSH'
-        ? `ssh student@${targetIp}`
-        : hostUrl;
+      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 3000);
+      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
+        connectionType: challenge.connectionType,
+        ipAddress: result.ipAddress,
+        internalPort,
+        subdomain: rawSubdomain,
+        targetNode: result.node,
+      });
 
       res.status(200).json({
         success: true,
@@ -143,29 +189,22 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     // 2. PROXMOX QEMU VM PROVISIONING
     // ==========================================
     if (runtimeType === 'PROXMOX_VM') {
-      const result = await proxmox.provisionVm(
-        targetNode,
-        templateId,
-        containerName,
-        {
-          cores: challenge.cpuCores || 2,
-          memoryMB: challenge.ramMB || 2048,
-          diskGB: challenge.diskGB || 20,
-          storagePool: challenge.storagePool || 'local-lvm',
-        }
-      );
+      const result = await proxmox.provisionVm(targetNode, templateId, containerName, {
+        cores: challenge.cpuCores || 2,
+        memoryMB: challenge.ramMB || 2048,
+        diskGB: challenge.diskGB || 20,
+        storagePool: challenge.storagePool || 'local-lvm',
+        sourceNode: challenge.templateNode || undefined,
+      });
 
-      const internalPort = challenge.internalPort || 80;
-      const targetIp = result.ipAddress || `${targetNode}.ctf.local`;
-      const isHttp = challenge.connectionType !== 'SSH';
-
-      const hostUrl = isHttp
-        ? (result.ipAddress ? `http://${result.ipAddress}:${internalPort}` : `http://${rawSubdomain}.${ctfDomain}`)
-        : `ssh student@${targetIp}`;
-
-      const connectionUrl = challenge.connectionType === 'SSH'
-        ? `ssh student@${targetIp}`
-        : hostUrl;
+      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 80);
+      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
+        connectionType: challenge.connectionType,
+        ipAddress: result.ipAddress,
+        internalPort,
+        subdomain: rawSubdomain,
+        targetNode: result.node,
+      });
 
       res.status(200).json({
         success: true,
@@ -184,16 +223,18 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     }
 
     // ==========================================
-    // 3. DOCKER FALLBACK PROVISIONING
+    // 3. DOCKER PROVISIONING
     // ==========================================
+    const internalPort = challenge.internalPort || 3000;
     const dockerResult = await docker.spawnContainer({
       image: challenge.dockerImage || 'bkimminich/juice-shop:v16.0.0',
       containerName,
-      internalPort: challenge.internalPort || 3000,
+      internalPort,
       subdomain: rawSubdomain,
       ctfDomain,
       traefikNetwork,
       memoryLimitMB: challenge.ramMB || 512,
+      cpuQuota: (challenge.cpuCores || 1) * 50000,
     });
 
     res.status(200).json({
@@ -207,7 +248,7 @@ app.post('/api/provision', async (req: Request, res: Response) => {
       containerId: dockerResult.containerId,
       containerName,
       subdomain: rawSubdomain,
-      internalPort: challenge.internalPort || 3000,
+      internalPort,
     });
   } catch (err: any) {
     console.error('[ChallengeHoste] Provisioning error:', err?.message || err);
@@ -220,13 +261,15 @@ app.post('/api/provision', async (req: Request, res: Response) => {
 
 /**
  * Main Deprovisioning Endpoint:
- * ChallengeHoste cleans up VM / CT in Proxmox or container in Docker
+ * ChallengeHoste stops & purges VM / CT (including disks) in Proxmox or removes Docker container
  */
 app.post('/api/deprovision', async (req: Request, res: Response) => {
   try {
     const { vmid, proxmoxNode, runtimeType, containerId, containerName } = req.body;
 
-    console.log(`[ChallengeHoste] Deprovisioning request (VMID: ${vmid}, Node: ${proxmoxNode}, Type: ${runtimeType})...`);
+    console.log(
+      `[ChallengeHoste] Deprovisioning request (VMID: ${vmid}, Node: ${proxmoxNode}, Type: ${runtimeType})...`
+    );
 
     if (vmid && (runtimeType === 'PROXMOX_CT' || String(containerId).startsWith('ct-'))) {
       await proxmox.destroyLxc(proxmoxNode || 'pms1', parseInt(vmid, 10));
@@ -236,7 +279,7 @@ app.post('/api/deprovision', async (req: Request, res: Response) => {
       await docker.destroyContainer(containerId || containerName);
     }
 
-    res.status(200).json({ success: true, message: 'Instance deprovisioned successfully' });
+    res.status(200).json({ success: true, message: 'Instance deprovisioned and purged from disk' });
   } catch (err: any) {
     console.error('[ChallengeHoste] Deprovision error:', err?.message || err);
     res.status(500).json({ error: 'Failed to deprovision instance', details: err?.message });
