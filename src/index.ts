@@ -1,7 +1,8 @@
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { ProxmoxService } from './proxmox.service';
+import { randomUUID } from 'crypto';
+import { ProxmoxService, ProvisionResult } from './proxmox.service';
 import { DockerService } from './docker.service';
 
 dotenv.config();
@@ -29,6 +30,51 @@ const docker = new DockerService(process.env.DOCKER_SOCKET || '/var/run/docker.s
 
 const ctfDomain = process.env.CTF_DOMAIN || 'ctf.local';
 const traefikNetwork = process.env.TRAEFIK_NETWORK || 'traefik_net';
+
+interface ProvisionJob {
+  jobId: string;
+  status: 'PROVISIONING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  stage: string;
+  runtimeType: string;
+  vmid: number;
+  proxmoxNode: string;
+  containerId: string;
+  containerName: string;
+  subdomain: string;
+  internalPort: number;
+  cancelled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+  result?: {
+    success: boolean;
+    runtimeType: string;
+    vmid: number;
+    proxmoxNode: string;
+    ipAddress: string | null;
+    hostUrl: string;
+    connectionUrl: string;
+    containerId: string;
+    containerName: string;
+    subdomain: string;
+    internalPort: number;
+    haEnabled: boolean;
+    haError?: string | null;
+  };
+}
+
+const provisionJobs = new Map<string, ProvisionJob>();
+const reservedVmIds = new Set<number>();
+
+// Periodically prune finished jobs older than 4 hours
+setInterval(() => {
+  const cutoff = Date.now() - 4 * 60 * 60 * 1000;
+  for (const [id, job] of provisionJobs.entries()) {
+    if (job.status !== 'PROVISIONING' && job.updatedAt < cutoff) {
+      provisionJobs.delete(id);
+    }
+  }
+}, 15 * 60 * 1000);
 
 function buildConnectionEndpoints(params: {
   connectionType?: string;
@@ -59,13 +105,57 @@ function buildConnectionEndpoints(params: {
     };
   }
 
-  // Default: HTTP (Web)
   const webUrl = ipAddress
     ? `http://${ipAddress}:${internalPort}`
     : `http://${subdomain}.${ctfDomain}`;
   return {
     hostUrl: webUrl,
     connectionUrl: webUrl,
+  };
+}
+
+function buildSubdomainAndName(username: string | undefined, challenge: any) {
+  const randomSuffix = Math.random().toString(36).substring(2, 6);
+  const rawSubdomain = `${username || 'user'}-${(challenge.slug || challenge.id).slice(0, 8)}-${randomSuffix}`
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-');
+  const containerName = `ctf-${rawSubdomain}`;
+  return { rawSubdomain, containerName };
+}
+
+function formatProxmoxProvisionPayload(
+  runtimeType: string,
+  result: ProvisionResult,
+  challenge: any,
+  rawSubdomain: string,
+  containerName: string
+) {
+  const defaultPort = runtimeType === 'PROXMOX_VM' ? 80 : 3000;
+  const internalPort =
+    challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : defaultPort);
+  const { hostUrl, connectionUrl } = buildConnectionEndpoints({
+    connectionType: challenge.connectionType,
+    ipAddress: result.ipAddress,
+    internalPort,
+    subdomain: rawSubdomain,
+    targetNode: result.node,
+  });
+
+  const prefix = runtimeType === 'PROXMOX_VM' ? 'vm' : 'ct';
+  return {
+    success: true,
+    runtimeType,
+    vmid: result.vmid,
+    proxmoxNode: result.node,
+    ipAddress: result.ipAddress || null,
+    hostUrl,
+    connectionUrl,
+    containerId: `${prefix}-${result.node}-${result.vmid}`,
+    containerName,
+    subdomain: rawSubdomain,
+    internalPort,
+    haEnabled: Boolean(result.haEnabled),
+    haError: result.haError ?? null,
   };
 }
 
@@ -77,20 +167,15 @@ app.get('/health', async (_req: Request, res: Response) => {
     proxmoxConnected: diag.connected,
     authMode: diag.authMode,
     proxmoxError: diag.error,
+    activeJobs: Array.from(provisionJobs.values()).filter((j) => j.status === 'PROVISIONING').length,
   });
 });
 
-/**
- * Diagnostic endpoint to inspect live Proxmox connectivity, auth mode, nodes & any API errors
- */
 app.get('/api/diagnostic', async (_req: Request, res: Response) => {
   const diag = await proxmox.getDiagnosticStatus();
   res.status(diag.connected ? 200 : 502).json(diag);
 });
 
-/**
- * Get Proxmox Cluster Nodes (pms1, pms2, pms3)
- */
 app.get('/api/nodes', async (_req: Request, res: Response) => {
   try {
     const nodes = await proxmox.getClusterNodes(true);
@@ -100,10 +185,6 @@ app.get('/api/nodes', async (_req: Request, res: Response) => {
   }
 });
 
-/**
- * Get detailed Proxmox Cluster Node Metrics (CPU %, Free RAM, Disk, Active Guests).
- * Returns 502 when Proxmox API is unreachable/unauthenticated instead of faking 0% / 16GB data.
- */
 app.get('/api/nodes/metrics', async (_req: Request, res: Response) => {
   try {
     const metrics = await proxmox.getClusterNodeMetrics();
@@ -117,9 +198,6 @@ app.get('/api/nodes/metrics', async (_req: Request, res: Response) => {
   }
 });
 
-/**
- * Auto-discover Templates available in Proxmox (LXC / QEMU)
- */
 app.get('/api/templates', async (_req: Request, res: Response) => {
   try {
     const templates = await proxmox.getTemplates();
@@ -129,9 +207,6 @@ app.get('/api/templates', async (_req: Request, res: Response) => {
   }
 });
 
-/**
- * Auto-discover Storages available in Proxmox
- */
 app.get('/api/storages', async (_req: Request, res: Response) => {
   try {
     const storages = await proxmox.getStorages();
@@ -142,11 +217,266 @@ app.get('/api/storages', async (_req: Request, res: Response) => {
 });
 
 /**
- * Main Provisioning Endpoint:
- * ChallengeHoste provisions instances strictly according to challenge.runtimeType:
- * - PROXMOX_CT -> Proxmox LXC Container (never silently downgraded to Docker)
- * - PROXMOX_VM -> Proxmox QEMU VM (never silently downgraded to Docker)
- * - DOCKER -> Docker container exposed via direct VM5 IP:hostPort
+ * ASYNC PROVISIONING START (Recommended for Proxmox CT / VM on slow servers):
+ * Allocates VMID + validates template immediately, launches clone -> hardware -> start -> HA -> IP
+ * in background (up to 60 minutes), and returns HTTP 202 with jobId immediately so Core-Backend & UI
+ * never hit HTTP 500 timeouts.
+ */
+app.post('/api/provision/async', async (req: Request, res: Response) => {
+  try {
+    const { username, challenge } = req.body;
+    if (!challenge) {
+      res.status(400).json({ error: 'Missing challenge specification' });
+      return;
+    }
+
+    const runtimeType = challenge.runtimeType || 'PROXMOX_CT';
+    if (runtimeType !== 'PROXMOX_CT' && runtimeType !== 'PROXMOX_VM') {
+      res.status(400).json({ error: 'Async Proxmox provisioning is only for PROXMOX_CT or PROXMOX_VM' });
+      return;
+    }
+
+    const requestedNode = challenge.proxmoxNode || process.env.PROXMOX_DEFAULT_NODE || 'pms1';
+    const templateId = challenge.templateId ? parseInt(challenge.templateId, 10) : 101;
+    const expectedType = runtimeType === 'PROXMOX_VM' ? 'qemu' : 'lxc';
+
+    const prep = await proxmox.prepareProvisionTarget(
+      requestedNode,
+      templateId,
+      expectedType,
+      reservedVmIds
+    );
+    reservedVmIds.add(prep.vmid);
+
+    const { rawSubdomain, containerName } = buildSubdomainAndName(username, challenge);
+    const defaultPort = runtimeType === 'PROXMOX_VM' ? 80 : 3000;
+    const internalPort =
+      challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : defaultPort);
+    const prefix = expectedType === 'qemu' ? 'vm' : 'ct';
+    const jobId = randomUUID();
+
+    const job: ProvisionJob = {
+      jobId,
+      status: 'PROVISIONING',
+      stage: `Duke filluar klonimin e Template ${templateId} (${prep.sourceNode}) -> VMID ${prep.vmid} në ${prep.targetNode}...`,
+      runtimeType,
+      vmid: prep.vmid,
+      proxmoxNode: prep.targetNode,
+      containerId: `${prefix}-${prep.targetNode}-${prep.vmid}`,
+      containerName,
+      subdomain: rawSubdomain,
+      internalPort,
+      cancelled: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    provisionJobs.set(jobId, job);
+
+    // Fire background Proxmox orchestration (no HTTP timeout limit!)
+    (async () => {
+      try {
+        const specs = {
+          cores: challenge.cpuCores || (expectedType === 'qemu' ? 2 : 1),
+          memoryMB: challenge.ramMB || (expectedType === 'qemu' ? 2048 : 1024),
+          diskGB: challenge.diskGB || (expectedType === 'qemu' ? 20 : 8),
+          storagePool: challenge.storagePool || 'local-lvm',
+          sourceNode: challenge.templateNode || prep.sourceNode,
+          enableHa: true,
+          onProgress: (stageMsg: string) => {
+            job.stage = stageMsg;
+            job.updatedAt = Date.now();
+          },
+        };
+
+        const provResult =
+          expectedType === 'qemu'
+            ? await proxmox.provisionVm(
+                prep.targetNode,
+                templateId,
+                containerName,
+                specs,
+                prep.vmid,
+                () => job.cancelled
+              )
+            : await proxmox.provisionLxc(
+                prep.targetNode,
+                templateId,
+                containerName,
+                specs,
+                prep.vmid,
+                () => job.cancelled
+              );
+
+        if (job.cancelled) {
+          if (expectedType === 'qemu') {
+            await proxmox.destroyVm(provResult.node, provResult.vmid).catch(() => null);
+          } else {
+            await proxmox.destroyLxc(provResult.node, provResult.vmid).catch(() => null);
+          }
+          job.status = 'CANCELLED';
+          job.updatedAt = Date.now();
+          return;
+        }
+
+        const formatted = formatProxmoxProvisionPayload(
+          runtimeType,
+          provResult,
+          challenge,
+          rawSubdomain,
+          containerName
+        );
+        job.proxmoxNode = formatted.proxmoxNode;
+        job.containerId = formatted.containerId;
+        job.internalPort = formatted.internalPort;
+        job.result = formatted;
+        job.status = 'COMPLETED';
+        job.stage = formatted.haEnabled
+          ? `Gati! Makina VMID ${formatted.vmid} u startua dhe u aktivizua në HA.`
+          : `Gati! Makina VMID ${formatted.vmid} u startua.`;
+        job.updatedAt = Date.now();
+      } catch (err: any) {
+        const detail =
+          err?.response?.data?.errors
+            ? JSON.stringify(err.response.data.errors)
+            : err?.response?.data || err?.message || String(err);
+
+        if (job.cancelled) {
+          job.status = 'CANCELLED';
+        } else {
+          job.status = 'FAILED';
+          job.error = typeof detail === 'string' ? detail : JSON.stringify(detail);
+        }
+        job.updatedAt = Date.now();
+        console.error(`[ChallengeHoste] Async job ${jobId} failed/cancelled:`, job.error || 'cancelled');
+
+        // Clean up any half-cloned guest if cancelled or failed after creation
+        try {
+          const exists = await proxmox.findGuestLocation(prep.vmid);
+          if (exists) {
+            if (exists.type === 'qemu') {
+              await proxmox.destroyVm(exists.node, prep.vmid);
+            } else {
+              await proxmox.destroyLxc(exists.node, prep.vmid);
+            }
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+      } finally {
+        reservedVmIds.delete(prep.vmid);
+      }
+    })();
+
+    res.status(202).json({
+      accepted: true,
+      jobId: job.jobId,
+      status: job.status,
+      stage: job.stage,
+      runtimeType: job.runtimeType,
+      vmid: job.vmid,
+      proxmoxNode: job.proxmoxNode,
+      containerId: job.containerId,
+      containerName: job.containerName,
+      subdomain: job.subdomain,
+      internalPort: job.internalPort,
+    });
+  } catch (err: any) {
+    const rawDetail =
+      err?.response?.data?.errors
+        ? JSON.stringify(err.response.data.errors)
+        : err?.response?.data || err?.message || String(err);
+    console.error('[ChallengeHoste] Async provision init error:', rawDetail);
+    res.status(500).json({
+      error: 'Failed to initiate Proxmox provisioning',
+      details: typeof rawDetail === 'string' ? rawDetail : JSON.stringify(rawDetail),
+      authMode: proxmox.getAuthModeLabel(),
+    });
+  }
+});
+
+/**
+ * Poll status of an async provisioning job
+ */
+app.get('/api/provision/jobs/:jobId', (req: Request, res: Response) => {
+  const job = provisionJobs.get(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ error: 'Provisioning job not found' });
+    return;
+  }
+  res.status(200).json(job);
+});
+
+/**
+ * Cancel an in-progress provisioning job
+ */
+app.post('/api/provision/cancel/:jobId', (req: Request, res: Response) => {
+  const job = provisionJobs.get(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ error: 'Provisioning job not found' });
+    return;
+  }
+  job.cancelled = true;
+  job.stage = 'Duke anuluar krijimin e makinës...';
+  job.updatedAt = Date.now();
+  res.status(200).json({ success: true, jobId: job.jobId });
+});
+
+/**
+ * Inspect live Proxmox guest status (recover if ChallengeHoste/Core-Backend restarted during clone)
+ */
+app.get('/api/guests/:vmid/status', async (req: Request, res: Response) => {
+  try {
+    const vmid = parseInt(req.params.vmid, 10);
+    if (isNaN(vmid)) {
+      res.status(400).json({ error: 'Invalid VMID' });
+      return;
+    }
+    const state = await proxmox.inspectGuestRuntimeState(vmid);
+    res.status(200).json(state);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to inspect guest status', details: err?.message });
+  }
+});
+
+/**
+ * Ensure an existing Proxmox guest (e.g. finished slow clone) is Started & HA-enabled and return IP
+ */
+app.post('/api/guests/:vmid/ensure-start-ha', async (req: Request, res: Response) => {
+  try {
+    const vmid = parseInt(req.params.vmid, 10);
+    if (isNaN(vmid)) {
+      res.status(400).json({ error: 'Invalid VMID' });
+      return;
+    }
+    const loc = await proxmox.findGuestLocation(vmid);
+    if (!loc) {
+      res.status(404).json({ error: `VMID ${vmid} not found in cluster` });
+      return;
+    }
+    await proxmox.ensureGuestStarted(loc.node, vmid, loc.type);
+    const ha = await proxmox.ensureHaResource(vmid, loc.type, 'started');
+    const ipAddress =
+      loc.type === 'qemu'
+        ? await proxmox.pollVmIp(loc.node, vmid, 12)
+        : await proxmox.pollLxcIp(loc.node, vmid, 12, 1500);
+
+    res.status(200).json({
+      success: true,
+      vmid,
+      node: loc.node,
+      type: loc.type,
+      status: 'running',
+      ipAddress: ipAddress || null,
+      haEnabled: ha.haEnabled,
+      haError: ha.haError ?? null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to start/HA guest', details: err?.message });
+  }
+});
+
+/**
+ * Synchronous Provisioning Endpoint (kept for Docker & backward compatibility)
  */
 app.post('/api/provision', async (req: Request, res: Response) => {
   try {
@@ -160,19 +490,12 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     const runtimeType = challenge.runtimeType || 'PROXMOX_CT';
     const targetNode = challenge.proxmoxNode || process.env.PROXMOX_DEFAULT_NODE || 'pms1';
     const templateId = challenge.templateId ? parseInt(challenge.templateId, 10) : 101;
-    const randomSuffix = Math.random().toString(36).substring(2, 6);
-    const rawSubdomain = `${username || 'user'}-${(challenge.slug || challenge.id).slice(0, 8)}-${randomSuffix}`
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '-');
-    const containerName = `ctf-${rawSubdomain}`;
+    const { rawSubdomain, containerName } = buildSubdomainAndName(username, challenge);
 
     console.log(
-      `[ChallengeHoste] Provisioning request for ${username} (Runtime: ${runtimeType}, TargetNode: ${targetNode}, Template: ${templateId}, AuthMode: ${proxmox.getAuthModeLabel()})...`
+      `[ChallengeHoste] Sync Provisioning for ${username} (Runtime: ${runtimeType}, TargetNode: ${targetNode}, Template: ${templateId}, AuthMode: ${proxmox.getAuthModeLabel()})...`
     );
 
-    // ==========================================
-    // 1. PROXMOX LXC CONTAINER PROVISIONING
-    // ==========================================
     if (runtimeType === 'PROXMOX_CT') {
       const result = await proxmox.provisionLxc(targetNode, templateId, containerName, {
         cores: challenge.cpuCores || 1,
@@ -180,36 +503,15 @@ app.post('/api/provision', async (req: Request, res: Response) => {
         diskGB: challenge.diskGB || 8,
         storagePool: challenge.storagePool || 'local-lvm',
         sourceNode: challenge.templateNode || undefined,
+        enableHa: true,
       });
 
-      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 3000);
-      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
-        connectionType: challenge.connectionType,
-        ipAddress: result.ipAddress,
-        internalPort,
-        subdomain: rawSubdomain,
-        targetNode: result.node,
-      });
-
-      res.status(200).json({
-        success: true,
-        runtimeType: 'PROXMOX_CT',
-        vmid: result.vmid,
-        proxmoxNode: result.node,
-        ipAddress: result.ipAddress || null,
-        hostUrl,
-        connectionUrl,
-        containerId: `ct-${result.node}-${result.vmid}`,
-        containerName,
-        subdomain: rawSubdomain,
-        internalPort,
-      });
+      res
+        .status(200)
+        .json(formatProxmoxProvisionPayload('PROXMOX_CT', result, challenge, rawSubdomain, containerName));
       return;
     }
 
-    // ==========================================
-    // 2. PROXMOX QEMU VM PROVISIONING
-    // ==========================================
     if (runtimeType === 'PROXMOX_VM') {
       const result = await proxmox.provisionVm(targetNode, templateId, containerName, {
         cores: challenge.cpuCores || 2,
@@ -217,36 +519,15 @@ app.post('/api/provision', async (req: Request, res: Response) => {
         diskGB: challenge.diskGB || 20,
         storagePool: challenge.storagePool || 'local-lvm',
         sourceNode: challenge.templateNode || undefined,
+        enableHa: true,
       });
 
-      const internalPort = challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 80);
-      const { hostUrl, connectionUrl } = buildConnectionEndpoints({
-        connectionType: challenge.connectionType,
-        ipAddress: result.ipAddress,
-        internalPort,
-        subdomain: rawSubdomain,
-        targetNode: result.node,
-      });
-
-      res.status(200).json({
-        success: true,
-        runtimeType: 'PROXMOX_VM',
-        vmid: result.vmid,
-        proxmoxNode: result.node,
-        ipAddress: result.ipAddress || null,
-        hostUrl,
-        connectionUrl,
-        containerId: `vm-${result.node}-${result.vmid}`,
-        containerName,
-        subdomain: rawSubdomain,
-        internalPort,
-      });
+      res
+        .status(200)
+        .json(formatProxmoxProvisionPayload('PROXMOX_VM', result, challenge, rawSubdomain, containerName));
       return;
     }
 
-    // ==========================================
-    // 3. DOCKER PROVISIONING (Direct host IP:port — no DNS needed)
-    // ==========================================
     const internalPort = challenge.internalPort || 3000;
     const vm5Ip = (process.env.VM5_HOST_IP || '192.168.200.15').trim();
     const dockerResult = await docker.spawnContainer({
@@ -290,11 +571,21 @@ app.post('/api/provision', async (req: Request, res: Response) => {
 
 /**
  * Main Deprovisioning Endpoint:
- * ChallengeHoste stops & purges VM / CT (including disks) in Proxmox or removes Docker container
+ * Removes from HA, stops & purges VM / CT (including disks) in Proxmox or removes Docker container
  */
 app.post('/api/deprovision', async (req: Request, res: Response) => {
   try {
     const { vmid, proxmoxNode, runtimeType, containerId, containerName } = req.body;
+
+    // Cancel any running async job matching this VMID/containerName
+    for (const job of provisionJobs.values()) {
+      if (
+        job.status === 'PROVISIONING' &&
+        ((vmid && job.vmid === Number(vmid)) || (containerName && job.containerName === containerName))
+      ) {
+        job.cancelled = true;
+      }
+    }
 
     console.log(
       `[ChallengeHoste] Deprovisioning request (VMID: ${vmid}, Node: ${proxmoxNode}, Type: ${runtimeType})...`
@@ -308,14 +599,14 @@ app.post('/api/deprovision', async (req: Request, res: Response) => {
       await docker.destroyContainer(containerId || containerName);
     }
 
-    res.status(200).json({ success: true, message: 'Instance deprovisioned and purged from disk' });
+    res.status(200).json({ success: true, message: 'Instance removed from HA, stopped, and purged from disk' });
   } catch (err: any) {
     console.error('[ChallengeHoste] Deprovision error:', err?.message || err);
     res.status(500).json({ error: 'Failed to deprovision instance', details: err?.message });
   }
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`🚀 [ChallengeHoste Orchestrator] Running on port ${PORT}`);
   proxmox
     .getDiagnosticStatus()
@@ -332,3 +623,7 @@ app.listen(PORT, () => {
     })
     .catch(() => null);
 });
+
+// Allow long-running sync requests up to 65 minutes if ever called synchronously
+server.requestTimeout = 65 * 60 * 1000;
+server.headersTimeout = 66 * 60 * 1000;

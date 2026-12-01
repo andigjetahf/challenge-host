@@ -8,8 +8,8 @@ export interface ProxmoxConfig {
   username?: string;
   password?: string;
   defaultNode: string; // e.g. pms1
-  defaultStorage: string; // e.g. local-lvm
-  defaultBridge: string; // e.g. vmbr0 or localnetwork
+  defaultStorage: string; // e.g. TrueNas
+  defaultBridge: string; // e.g. localnetwork or vmbr0
 }
 
 export interface HardwareSpecs {
@@ -19,6 +19,8 @@ export interface HardwareSpecs {
   swapMB?: number;
   storagePool?: string;
   sourceNode?: string | null;
+  enableHa?: boolean;
+  onProgress?: (stage: string) => void;
 }
 
 export interface ProvisionResult {
@@ -27,6 +29,8 @@ export interface ProvisionResult {
   ipAddress?: string;
   status: string;
   hostname: string;
+  haEnabled?: boolean;
+  haError?: string | null;
 }
 
 export interface ProxmoxNodeMetrics {
@@ -44,7 +48,7 @@ export interface ProxmoxNodeMetrics {
   uptime: number;
 }
 
-interface GuestLocation {
+export interface GuestLocation {
   node: string;
   type: 'lxc' | 'qemu';
   name?: string;
@@ -55,6 +59,12 @@ interface GuestLocation {
 interface RetriableAxiosConfig extends InternalAxiosRequestConfig {
   _retriedAuth?: boolean;
 }
+
+// Low-performance / NFS Proxmox cloning can take 25-45+ min; allow 60 min by default
+const DEFAULT_LONG_TASK_TIMEOUT_MS = parseInt(
+  process.env.PROXMOX_TASK_TIMEOUT_MS || String(60 * 60 * 1000),
+  10
+);
 
 function cleanEnvValue(val?: string): string {
   if (!val) return '';
@@ -129,18 +139,17 @@ export class ProxmoxService {
       password: cleanEnvValue(rawConfig.password),
       defaultNode: cleanEnvValue(rawConfig.defaultNode) || 'pms1',
       defaultStorage: cleanEnvValue(rawConfig.defaultStorage) || 'TrueNas',
-      defaultBridge: cleanEnvValue(rawConfig.defaultBridge) || 'vmbr0',
+      defaultBridge: cleanEnvValue(rawConfig.defaultBridge) || 'localnetwork',
     };
 
     const httpsAgent = new https.Agent({ rejectUnauthorized: false });
 
     this.client = axios.create({
       baseURL: this.config.baseUrl,
-      timeout: 30000,
+      timeout: 60000,
       httpsAgent,
     });
 
-    // Request interceptor: attach either API Token or Username/Password Ticket
     this.client.interceptors.request.use(async (req) => {
       const hasToken = Boolean(this.config.tokenId && this.config.tokenSecret);
       const hasPassword = Boolean(this.config.username && this.config.password);
@@ -159,8 +168,6 @@ export class ProxmoxService {
       return req;
     });
 
-    // Response interceptor: transparent failover from invalid/restricted API token -> ticket auth,
-    // and automatic ticket refresh on 401 expiry
     this.client.interceptors.response.use(
       (res) => {
         this.lastError = null;
@@ -184,7 +191,7 @@ export class ProxmoxService {
 
           if (hasToken && !this.preferTicketAuth) {
             console.warn(
-              `[ProxmoxService] API Token (${this.config.tokenId}) rejected with HTTP ${status}. Falling back to Ticket auth (${this.config.username})...`
+              `[ProxmoxService] API Token (${this.config.tokenId}) rejected with HTTP ${status}. Switching to Ticket auth (${this.config.username})...`
             );
             this.preferTicketAuth = true;
             this.ticket = undefined;
@@ -249,7 +256,7 @@ export class ProxmoxService {
 
         const res = await axios.post(`${this.config.baseUrl}/access/ticket`, params.toString(), {
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          timeout: 12000,
+          timeout: 15000,
           httpsAgent: new https.Agent({ rejectUnauthorized: false }),
         });
 
@@ -258,7 +265,6 @@ export class ProxmoxService {
         if (!this.ticket) {
           throw new Error('Proxmox /access/ticket returned empty ticket');
         }
-        // Valid for 2 hours; refresh at 90 minutes
         this.ticketExpiresAt = Date.now() + 90 * 60 * 1000;
         console.log(`[ProxmoxService] Ticket authentication succeeded as ${this.config.username}`);
       } catch (err: any) {
@@ -274,9 +280,6 @@ export class ProxmoxService {
     return this.ticketPromise;
   }
 
-  /**
-   * Diagnostic check called on startup and via /api/diagnostic
-   */
   async getDiagnosticStatus(): Promise<{
     connected: boolean;
     baseUrl: string;
@@ -316,9 +319,14 @@ export class ProxmoxService {
   }
 
   /**
-   * Poll a Proxmox async task (UPID) until completion or error.
+   * Poll a Proxmox async task (UPID) up to timeoutMs (default 60 minutes for slow servers/storage).
    */
-  async waitForTask(node: string, upid?: string, timeoutMs = 120000): Promise<void> {
+  async waitForTask(
+    node: string,
+    upid?: string,
+    timeoutMs = DEFAULT_LONG_TASK_TIMEOUT_MS,
+    shouldCancel?: () => boolean
+  ): Promise<void> {
     if (!upid || typeof upid !== 'string' || !upid.startsWith('UPID:')) {
       await new Promise((r) => setTimeout(r, 3000));
       return;
@@ -327,11 +335,18 @@ export class ProxmoxService {
     const taskNode = upid.split(':')[1] || node;
     const encodedUpid = encodeURIComponent(upid);
     const deadline = Date.now() + timeoutMs;
+    let consecutivePollErrors = 0;
 
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500));
+      if (shouldCancel?.()) {
+        throw new Error('Provisioning cancelled by user/admin');
+      }
+
+      await new Promise((r) => setTimeout(r, 3000));
+
       try {
         const res = await this.client.get(`/nodes/${taskNode}/tasks/${encodedUpid}/status`);
+        consecutivePollErrors = 0;
         const task = res.data?.data;
         if (task?.status === 'stopped') {
           if (task.exitstatus && task.exitstatus !== 'OK') {
@@ -343,15 +358,146 @@ export class ProxmoxService {
         if (err?.message?.startsWith('Proxmox task failed')) {
           throw err;
         }
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= 20) {
+          throw new Error(
+            `Lost connection polling Proxmox task on ${taskNode} (${upid}): ${extractProxmoxError(err)}`
+          );
+        }
       }
     }
 
-    throw new Error(`Timed out waiting for Proxmox task on ${taskNode}: ${upid}`);
+    throw new Error(
+      `Timed out after ${Math.round(timeoutMs / 60000)}m waiting for Proxmox task on ${taskNode}: ${upid}`
+    );
   }
 
   /**
-   * Resolve which cluster node currently owns a given VMID/CTID and whether it's a template/running.
+   * Register the VM/CT in Proxmox Datacenter HA Manager (state='started') for automatic start & failover.
    */
+  async ensureHaResource(
+    vmid: number,
+    guestType: 'lxc' | 'qemu',
+    state: 'started' | 'stopped' | 'enabled' | 'disabled' = 'started'
+  ): Promise<{ haEnabled: boolean; haError?: string }> {
+    const sid = guestType === 'qemu' ? `vm:${vmid}` : `ct:${vmid}`;
+    const haGroup = cleanEnvValue(process.env.PROXMOX_HA_GROUP);
+    const maxRestart = parseInt(process.env.PROXMOX_HA_MAX_RESTART || '2', 10);
+    const maxRelocate = parseInt(process.env.PROXMOX_HA_MAX_RELOCATE || '1', 10);
+
+    try {
+      const createParams = new URLSearchParams();
+      createParams.append('sid', sid);
+      createParams.append('state', state);
+      createParams.append('max_restart', String(maxRestart));
+      createParams.append('max_relocate', String(maxRelocate));
+      createParams.append('comment', 'CyberRange CTF Managed HA');
+      if (haGroup) createParams.append('group', haGroup);
+
+      await this.client.post('/cluster/ha/resources', createParams.toString(), {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      });
+      console.log(`[ProxmoxService] HA enabled for ${sid} (state=${state})`);
+      return { haEnabled: true };
+    } catch (createErr: any) {
+      const errMsg = extractProxmoxError(createErr);
+      // If resource already exists in HA, update its state
+      if (errMsg.toLowerCase().includes('already') || createErr?.response?.status === 400) {
+        try {
+          const updateParams = new URLSearchParams();
+          updateParams.append('state', state);
+          updateParams.append('max_restart', String(maxRestart));
+          updateParams.append('max_relocate', String(maxRelocate));
+          if (haGroup) updateParams.append('group', haGroup);
+
+          await this.client.put(`/cluster/ha/resources/${encodeURIComponent(sid)}`, updateParams.toString(), {
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          });
+          console.log(`[ProxmoxService] HA updated for ${sid} (state=${state})`);
+          return { haEnabled: true };
+        } catch (updateErr: any) {
+          const upMsg = extractProxmoxError(updateErr);
+          console.warn(`[ProxmoxService] HA registration warning for ${sid}: ${upMsg}`);
+          return { haEnabled: false, haError: upMsg };
+        }
+      }
+      console.warn(`[ProxmoxService] HA registration warning for ${sid}: ${errMsg}`);
+      return { haEnabled: false, haError: errMsg };
+    }
+  }
+
+  /**
+   * Remove a VM/CT from Proxmox HA Manager BEFORE stopping/destroying it (required by Proxmox HA).
+   */
+  async removeHaResource(vmid: number, guestType: 'lxc' | 'qemu'): Promise<void> {
+    const sid = guestType === 'qemu' ? `vm:${vmid}` : `ct:${vmid}`;
+    try {
+      await this.client.delete(`/cluster/ha/resources/${encodeURIComponent(sid)}`);
+      console.log(`[ProxmoxService] Removed ${sid} from Proxmox HA Manager`);
+
+      // Wait briefly until HA Manager releases the service entry (max 10s)
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          await this.client.get(`/cluster/ha/resources/${encodeURIComponent(sid)}`);
+        } catch {
+          // 404/error means removed from HA CRM
+          break;
+        }
+      }
+    } catch {
+      // Not in HA or already removed
+    }
+  }
+
+  /**
+   * Ensure guest is actually started and running in Proxmox, with verification retry.
+   */
+  async ensureGuestStarted(
+    node: string,
+    vmid: number,
+    guestType: 'lxc' | 'qemu',
+    shouldCancel?: () => boolean
+  ): Promise<void> {
+    const apiKind = guestType === 'qemu' ? 'qemu' : 'lxc';
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const statusRes = await this.client.get(`/nodes/${node}/${apiKind}/${vmid}/status/current`);
+        if (statusRes.data?.data?.status === 'running') {
+          console.log(`[ProxmoxService] ${apiKind.toUpperCase()} ${vmid} on ${node} is already RUNNING.`);
+          return;
+        }
+      } catch {
+        // Proceed to issue start
+      }
+
+      console.log(`[ProxmoxService] Starting ${apiKind.toUpperCase()} ${vmid} on ${node} (attempt ${attempt}/2)...`);
+      try {
+        const startRes = await this.client.post(`/nodes/${node}/${apiKind}/${vmid}/status/start`);
+        await this.waitForTask(node, startRes.data?.data, 10 * 60 * 1000, shouldCancel);
+      } catch (startErr: any) {
+        const msg = extractProxmoxError(startErr);
+        if (!msg.toLowerCase().includes('already running')) {
+          if (attempt === 2) throw startErr;
+          console.warn(`[ProxmoxService] Start attempt ${attempt} warning on ${vmid}: ${msg}`);
+        }
+      }
+
+      // Give Proxmox status a moment to settle and confirm running
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        const checkRes = await this.client.get(`/nodes/${node}/${apiKind}/${vmid}/status/current`);
+        if (checkRes.data?.data?.status === 'running') {
+          console.log(`[ProxmoxService] Confirmed ${apiKind.toUpperCase()} ${vmid} on ${node} is RUNNING.`);
+          return;
+        }
+      } catch {
+        // retry loop
+      }
+    }
+  }
+
   async findGuestLocation(vmid: number): Promise<GuestLocation | null> {
     try {
       const res = await this.client.get('/cluster/resources?type=vm');
@@ -372,9 +518,6 @@ export class ProxmoxService {
     return null;
   }
 
-  /**
-   * Resolve valid storage pool on the given node for 'rootdir' (LXC) or 'images' (QEMU).
-   */
   async resolveStorageForNode(
     node: string,
     requestedStorage: string | undefined,
@@ -398,7 +541,7 @@ export class ProxmoxService {
         );
       }
 
-      for (const pref of ['local-lvm', 'TrueNas', 'local']) {
+      for (const pref of ['TrueNas', 'local-lvm', 'local']) {
         if (names.includes(pref)) return pref;
       }
       return names[0];
@@ -407,9 +550,6 @@ export class ProxmoxService {
     }
   }
 
-  /**
-   * Discover bridges and SDN VNets on a node so cloned containers never attach to a non-existent bridge.
-   */
   async resolveBridgeForNode(node: string, existingNet0?: string): Promise<string> {
     const existingBridgeMatch = existingNet0 ? String(existingNet0).match(/bridge=([^,\s]+)/i) : null;
     const existingBridge = existingBridgeMatch?.[1];
@@ -460,9 +600,6 @@ export class ProxmoxService {
     return existingBridge || this.config.defaultBridge || 'localnetwork';
   }
 
-  /**
-   * Dynamically find an unused IPv4 on the LAN subnet ONLY if DHCP fails after timeout.
-   */
   async allocateFallbackStaticIp(): Promise<{ ip: string; gateway: string } | null> {
     const subnetBase = cleanEnvValue(process.env.PROXMOX_FALLBACK_SUBNET) || '192.168.200';
     const gateway = cleanEnvValue(process.env.PROXMOX_FALLBACK_GATEWAY) || `${subnetBase}.1`;
@@ -480,6 +617,7 @@ export class ProxmoxService {
         `${subnetBase}.201`,
         `${subnetBase}.202`,
         `${subnetBase}.203`,
+        `${subnetBase}.204`,
       ]);
 
       const clusterRes = await this.client.get('/cluster/resources?type=vm');
@@ -520,14 +658,14 @@ export class ProxmoxService {
     return null;
   }
 
-  /**
-   * Get next available VMID in the Proxmox cluster (>= 300 reserved for student labs).
-   */
-  async getNextVmId(): Promise<number> {
+  async getNextVmId(reservedSet?: Set<number>): Promise<number> {
     try {
       const res = await this.client.get('/cluster/resources?type=vm');
       const vms = res.data?.data || [];
       const usedIds = new Set<number>(vms.map((v: any) => parseInt(v.vmid, 10)));
+      if (reservedSet) {
+        for (const id of reservedSet) usedIds.add(id);
+      }
 
       let candidate = 300;
       while (usedIds.has(candidate)) {
@@ -538,7 +676,9 @@ export class ProxmoxService {
       try {
         const res = await this.client.get('/cluster/nextid');
         if (res.data?.data) {
-          return parseInt(res.data.data, 10);
+          let next = Math.max(300, parseInt(res.data.data, 10));
+          while (reservedSet?.has(next)) next++;
+          return next;
         }
       } catch {
         // ignore
@@ -548,14 +688,63 @@ export class ProxmoxService {
   }
 
   /**
-   * Clone and Provision a Proxmox LXC Container (CT) with cross-node placement & hardware specs
+   * Prepare & validate Proxmox target parameters BEFORE starting slow async clone.
+   */
+  async prepareProvisionTarget(
+    targetNodeInput: string,
+    templateId: number,
+    expectedType: 'lxc' | 'qemu',
+    reservedVmIds?: Set<number>
+  ): Promise<{
+    vmid: number;
+    sourceNode: string;
+    targetNode: string;
+    location: GuestLocation;
+  }> {
+    const location = await this.findGuestLocation(templateId);
+    if (!location) {
+      throw new Error(
+        `Template/Machine ID ${templateId} was not found in Proxmox cluster (${this.config.baseUrl}, auth=${this.getAuthModeLabel()}).`
+      );
+    }
+
+    if (location.type !== expectedType) {
+      throw new Error(
+        `ID ${templateId} (${location.name || templateId}) on ${location.node} is ${
+          location.type === 'qemu' ? 'QEMU VM' : 'LXC Container'
+        }, not ${expectedType.toUpperCase()}. Check challenge Runtime Type.`
+      );
+    }
+
+    if (expectedType === 'lxc' && !location.isTemplate && location.status === 'running') {
+      throw new Error(
+        `LXC CT ${templateId} (${location.name || templateId}) on ${location.node} is currently RUNNING and not a Template. Convert CT ${templateId} to a Template or stop it in Proxmox before cloning.`
+      );
+    }
+
+    const sourceNode = location.node || this.config.defaultNode;
+    const targetNode = targetNodeInput && targetNodeInput !== 'AUTO' ? targetNodeInput : sourceNode;
+    const vmid = await this.getNextVmId(reservedVmIds);
+
+    return { vmid, sourceNode, targetNode, location };
+  }
+
+  /**
+   * Clone, configure hardware & DHCP, START, enable HA, and discover IP for Proxmox LXC CT.
    */
   async provisionLxc(
     node: string,
     templateId: number,
     hostname: string,
-    specs: HardwareSpecs
+    specs: HardwareSpecs,
+    preAllocatedVmid?: number,
+    shouldCancel?: () => boolean
   ): Promise<ProvisionResult> {
+    const emit = (msg: string) => {
+      console.log(`[ProxmoxService] ${msg}`);
+      specs.onProgress?.(msg);
+    };
+
     const location = await this.findGuestLocation(templateId);
     if (!location && specs.sourceNode == null) {
       throw new Error(
@@ -565,7 +754,7 @@ export class ProxmoxService {
 
     if (location?.type === 'qemu') {
       throw new Error(
-        `ID ${templateId} (${location.name || templateId}) on ${location.node} is a QEMU VM, not an LXC container. Change Runtime Type to QEMU VM.`
+        `ID ${templateId} (${location.name || templateId}) on ${location.node} is a QEMU VM, not an LXC container.`
       );
     }
 
@@ -577,21 +766,24 @@ export class ProxmoxService {
 
     const sourceNode = specs.sourceNode || location?.node || node || this.config.defaultNode;
     const targetNode = node && node !== 'AUTO' ? node : sourceNode;
-    const vmid = await this.getNextVmId();
-    const safeHostname = hostname.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+$/, '').slice(0, 63) || `ctf-${vmid}`;
+    const vmid = preAllocatedVmid || (await this.getNextVmId());
+    const safeHostname =
+      hostname.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+$/, '').slice(0, 63) || `ctf-${vmid}`;
     const resolvedStorage = await this.resolveStorageForNode(
       targetNode,
       specs.storagePool || this.config.defaultStorage,
       'rootdir'
     );
 
-    console.log(
-      `[ProxmoxService] Cloning LXC CT ${templateId} (on ${sourceNode}) -> VMID ${vmid} target node ${targetNode} (storage: ${resolvedStorage || 'default'})...`
+    emit(
+      `1/5 Duke klonuar LXC CT ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
+        resolvedStorage || 'default'
+      })...`
     );
 
     let actualNode = targetNode;
 
-    // 1. Clone LXC (with target/storage fallbacks)
+    // 1. Clone LXC (waits up to 60 min for slow storage / TrueNas / low-perf servers)
     if (sourceNode === targetNode) {
       try {
         const clonePayload: Record<string, any> = {
@@ -601,18 +793,21 @@ export class ProxmoxService {
         };
         if (resolvedStorage) clonePayload.storage = resolvedStorage;
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/lxc/${templateId}/clone`, clonePayload);
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
       } catch (sameCloneErr: any) {
+        if (shouldCancel?.()) throw sameCloneErr;
         if (resolvedStorage) {
           console.warn(
-            `[ProxmoxService] LXC clone with storage='${resolvedStorage}' failed (${extractProxmoxError(sameCloneErr)}). Retrying with template default storage...`
+            `[ProxmoxService] LXC clone with storage='${resolvedStorage}' failed (${extractProxmoxError(
+              sameCloneErr
+            )}). Retrying with template default storage...`
           );
           const cloneRes = await this.client.post(`/nodes/${sourceNode}/lxc/${templateId}/clone`, {
             newid: vmid,
             hostname: safeHostname,
             full: 1,
           });
-          await this.waitForTask(sourceNode, cloneRes.data?.data);
+          await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         } else {
           throw new Error(`Proxmox LXC clone failed on ${sourceNode}: ${extractProxmoxError(sameCloneErr)}`);
         }
@@ -628,38 +823,42 @@ export class ProxmoxService {
         };
         if (resolvedStorage) crossPayload.storage = resolvedStorage;
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/lxc/${templateId}/clone`, crossPayload);
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         actualNode = targetNode;
       } catch (crossCloneErr: any) {
+        if (shouldCancel?.()) throw crossCloneErr;
         console.warn(
-          `[ProxmoxService] Direct cross-node LXC clone ${sourceNode} -> ${targetNode} rejected (${extractProxmoxError(crossCloneErr)}). Cloning on ${sourceNode} and migrating...`
+          `[ProxmoxService] Direct cross-node LXC clone ${sourceNode} -> ${targetNode} rejected (${extractProxmoxError(
+            crossCloneErr
+          )}). Cloning on ${sourceNode} and migrating...`
         );
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/lxc/${templateId}/clone`, {
           newid: vmid,
           hostname: safeHostname,
           full: 1,
         });
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         actualNode = sourceNode;
 
         try {
           const migPayload: Record<string, any> = { target: targetNode };
-          if (resolvedStorage) {
-            migPayload['target-storage'] = resolvedStorage;
-          }
+          if (resolvedStorage) migPayload['target-storage'] = resolvedStorage;
           const migRes = await this.client.post(`/nodes/${sourceNode}/lxc/${vmid}/migrate`, migPayload);
-          await this.waitForTask(sourceNode, migRes.data?.data);
+          await this.waitForTask(sourceNode, migRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
           actualNode = targetNode;
         } catch (migErr: any) {
           console.warn(
-            `[ProxmoxService] LXC offline migration ${sourceNode} -> ${targetNode} failed (${extractProxmoxError(migErr)}); continuing on ${sourceNode}.`
+            `[ProxmoxService] LXC offline migration ${sourceNode} -> ${targetNode} failed (${extractProxmoxError(
+              migErr
+            )}); continuing on ${sourceNode}.`
           );
           actualNode = sourceNode;
         }
       }
     }
 
-    // 2. Inspect cloned CT config so we preserve its valid bridge (e.g. localnetwork) & disk size
+    // 2. Apply Hardware Specs & Bridge/DHCP network
+    emit(`2/5 Duke aplikuar CPU/RAM, diskun dhe rrjetin (DHCP) për CT ${vmid} në ${actualNode}...`);
     let currentCfg: Record<string, any> = {};
     try {
       const cfgRes = await this.client.get(`/nodes/${actualNode}/lxc/${vmid}/config`);
@@ -668,14 +867,12 @@ export class ProxmoxService {
       // ignore
     }
 
-    // Apply CPU/RAM independently first so a network warning never blocks hardware sizing
     const hwPayload: Record<string, any> = {};
     if (specs.cores) hwPayload.cores = specs.cores;
     if (specs.memoryMB) hwPayload.memory = specs.memoryMB;
     if (specs.swapMB !== undefined) hwPayload.swap = specs.swapMB;
 
     if (Object.keys(hwPayload).length > 0) {
-      console.log(`[ProxmoxService] Applying CPU/RAM on CT ${vmid} (${actualNode}):`, hwPayload);
       try {
         await this.client.put(`/nodes/${actualNode}/lxc/${vmid}/config`, hwPayload);
       } catch (hwErr: any) {
@@ -683,32 +880,29 @@ export class ProxmoxService {
       }
     }
 
-    // Resolve the actual node bridge (keeps template's 'localnetwork' if present on node!)
     const existingNet0 = typeof currentCfg.net0 === 'string' ? currentCfg.net0 : '';
     const resolvedBridge = await this.resolveBridgeForNode(actualNode, existingNet0);
     const hwaddrMatch = existingNet0.match(/hwaddr=([^,\s]+)/i);
     const hwaddrPart = hwaddrMatch ? `hwaddr=${hwaddrMatch[1]},` : '';
     const dhcpNet0 = `name=eth0,bridge=${resolvedBridge},${hwaddrPart}ip=dhcp`;
 
-    console.log(`[ProxmoxService] Setting net0 on CT ${vmid} (${actualNode}): ${dhcpNet0}`);
     try {
       await this.client.put(`/nodes/${actualNode}/lxc/${vmid}/config`, { net0: dhcpNet0 });
     } catch (netErr: any) {
       console.warn(`[ProxmoxService] net0 config warning on CT ${vmid}:`, extractProxmoxError(netErr));
     }
 
-    // 3. Apply Disk Size if larger than cloned template disk
+    // Resize rootfs only if requested > template disk
     if (specs.diskGB && specs.diskGB > 0) {
       try {
         const currentGB = parseDiskSizeGB(currentCfg.rootfs);
         if (specs.diskGB > currentGB) {
-          console.log(`[ProxmoxService] Resizing LXC ${vmid} rootfs from ${currentGB}G to ${specs.diskGB}G`);
           const resizeRes = await this.client.put(`/nodes/${actualNode}/lxc/${vmid}/resize`, {
             disk: 'rootfs',
             size: `${specs.diskGB}G`,
           });
           if (resizeRes.data?.data) {
-            await this.waitForTask(actualNode, resizeRes.data.data);
+            await this.waitForTask(actualNode, resizeRes.data.data, 15 * 60 * 1000, shouldCancel);
           }
         }
       } catch (resizeErr: any) {
@@ -716,26 +910,33 @@ export class ProxmoxService {
       }
     }
 
-    // 4. Start the container
-    console.log(`[ProxmoxService] Starting LXC CT ${vmid} on ${actualNode}...`);
-    const startRes = await this.client.post(`/nodes/${actualNode}/lxc/${vmid}/status/start`);
-    await this.waitForTask(actualNode, startRes.data?.data);
+    // 3. Start the container & confirm it is RUNNING
+    emit(`3/5 Duke nisur (START) kontejnerin CT ${vmid} në nyjen ${actualNode}...`);
+    await this.ensureGuestStarted(actualNode, vmid, 'lxc', shouldCancel);
 
-    // 5. Poll for DHCP IPv4 address
-    let ipAddress = await this.pollLxcIp(actualNode, vmid, 18, 1500);
+    // 4. Register in Proxmox High Availability (HA: ct:<vmid>, state=started)
+    let haResult: { haEnabled: boolean; haError?: string } = { haEnabled: false };
+    if (specs.enableHa !== false) {
+      emit(`4/5 Duke aktivizuar Proxmox High Availability (HA) për ct:${vmid}...`);
+      haResult = await this.ensureHaResource(vmid, 'lxc', 'started');
+    }
 
-    // 6. Safety fallback: if DHCP timed out (no DHCP server on VLAN), assign a free non-colliding static IP
+    // 5. Poll for DHCP IPv4 address (generous wait for slower servers)
+    emit(`5/5 Duke zbuluar adresën IP të CT ${vmid} (DHCP / Rrjeti ${resolvedBridge})...`);
+    let ipAddress = await this.pollLxcIp(actualNode, vmid, 24, 2000);
+
+    // Static IP pool fallback ONLY if DHCP yielded no IP after polling
     if (!ipAddress && process.env.PROXMOX_STATIC_FALLBACK !== 'false') {
       const staticFallback = await this.allocateFallbackStaticIp();
       if (staticFallback) {
         const staticNet0 = `name=eth0,bridge=${resolvedBridge},${hwaddrPart}ip=${staticFallback.ip}/24,gw=${staticFallback.gateway}`;
         console.warn(
-          `[ProxmoxService] CT ${vmid} did not acquire a DHCP IP within timeout. Assigning free pool IP: ${staticFallback.ip}/24 (gw ${staticFallback.gateway})...`
+          `[ProxmoxService] CT ${vmid} got no DHCP IP after polling. Assigning free pool IP: ${staticFallback.ip}/24...`
         );
         try {
           await this.client.put(`/nodes/${actualNode}/lxc/${vmid}/config`, { net0: staticNet0 });
-          await new Promise((r) => setTimeout(r, 2500));
-          ipAddress = (await this.pollLxcIp(actualNode, vmid, 4, 1500)) || staticFallback.ip;
+          await new Promise((r) => setTimeout(r, 3000));
+          ipAddress = (await this.pollLxcIp(actualNode, vmid, 5, 1500)) || staticFallback.ip;
         } catch (staticErr: any) {
           console.warn(`[ProxmoxService] Static IP fallback warning on CT ${vmid}:`, extractProxmoxError(staticErr));
         }
@@ -748,18 +949,27 @@ export class ProxmoxService {
       ipAddress,
       status: 'RUNNING',
       hostname: safeHostname,
+      haEnabled: haResult.haEnabled,
+      haError: haResult.haError ?? null,
     };
   }
 
   /**
-   * Clone and Provision a Proxmox QEMU Virtual Machine (VM) with cross-node placement & hardware specs
+   * Clone, configure hardware, START, enable HA, and discover IP for Proxmox QEMU VM.
    */
   async provisionVm(
     node: string,
     templateId: number,
     name: string,
-    specs: HardwareSpecs
+    specs: HardwareSpecs,
+    preAllocatedVmid?: number,
+    shouldCancel?: () => boolean
   ): Promise<ProvisionResult> {
+    const emit = (msg: string) => {
+      console.log(`[ProxmoxService] ${msg}`);
+      specs.onProgress?.(msg);
+    };
+
     const location = await this.findGuestLocation(templateId);
     if (!location && specs.sourceNode == null) {
       throw new Error(
@@ -769,22 +979,25 @@ export class ProxmoxService {
 
     if (location?.type === 'lxc') {
       throw new Error(
-        `ID ${templateId} (${location.name || templateId}) on ${location.node} is an LXC container, not a QEMU VM. Change Runtime Type to LXC Container (CT).`
+        `ID ${templateId} (${location.name || templateId}) on ${location.node} is an LXC container, not a QEMU VM.`
       );
     }
 
     const sourceNode = specs.sourceNode || location?.node || node || this.config.defaultNode;
     const targetNode = node && node !== 'AUTO' ? node : sourceNode;
-    const vmid = await this.getNextVmId();
-    const safeName = name.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+$/, '').slice(0, 63) || `ctf-vm-${vmid}`;
+    const vmid = preAllocatedVmid || (await this.getNextVmId());
+    const safeName =
+      name.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+$/, '').slice(0, 63) || `ctf-vm-${vmid}`;
     const resolvedStorage = await this.resolveStorageForNode(
       targetNode,
       specs.storagePool || this.config.defaultStorage,
       'images'
     );
 
-    console.log(
-      `[ProxmoxService] Cloning QEMU VM ${templateId} (on ${sourceNode}) -> VMID ${vmid} target node ${targetNode} (storage: ${resolvedStorage || 'default'})...`
+    emit(
+      `1/5 Duke klonuar QEMU VM ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
+        resolvedStorage || 'default'
+      })...`
     );
 
     let actualNode = targetNode;
@@ -799,18 +1012,21 @@ export class ProxmoxService {
         };
         if (resolvedStorage) clonePayload.storage = resolvedStorage;
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/qemu/${templateId}/clone`, clonePayload);
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
       } catch (sameErr: any) {
+        if (shouldCancel?.()) throw sameErr;
         if (resolvedStorage) {
           console.warn(
-            `[ProxmoxService] VM clone with storage='${resolvedStorage}' failed (${extractProxmoxError(sameErr)}). Retrying default storage...`
+            `[ProxmoxService] VM clone with storage='${resolvedStorage}' failed (${extractProxmoxError(
+              sameErr
+            )}). Retrying default storage...`
           );
           const cloneRes = await this.client.post(`/nodes/${sourceNode}/qemu/${templateId}/clone`, {
             newid: vmid,
             name: safeName,
             full: 1,
           });
-          await this.waitForTask(sourceNode, cloneRes.data?.data);
+          await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         } else {
           throw new Error(`Proxmox VM clone failed on ${sourceNode}: ${extractProxmoxError(sameErr)}`);
         }
@@ -826,18 +1042,21 @@ export class ProxmoxService {
         };
         if (resolvedStorage) crossPayload.storage = resolvedStorage;
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/qemu/${templateId}/clone`, crossPayload);
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         actualNode = targetNode;
       } catch (crossCloneErr: any) {
+        if (shouldCancel?.()) throw crossCloneErr;
         console.warn(
-          `[ProxmoxService] Direct cross-node VM clone ${sourceNode} -> ${targetNode} rejected (${extractProxmoxError(crossCloneErr)}). Cloning on ${sourceNode} and migrating...`
+          `[ProxmoxService] Direct cross-node VM clone ${sourceNode} -> ${targetNode} rejected (${extractProxmoxError(
+            crossCloneErr
+          )}). Cloning on ${sourceNode} and migrating...`
         );
         const cloneRes = await this.client.post(`/nodes/${sourceNode}/qemu/${templateId}/clone`, {
           newid: vmid,
           name: safeName,
           full: 1,
         });
-        await this.waitForTask(sourceNode, cloneRes.data?.data);
+        await this.waitForTask(sourceNode, cloneRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
         actualNode = sourceNode;
 
         try {
@@ -845,22 +1064,23 @@ export class ProxmoxService {
             target: targetNode,
             'with-local-disks': 1,
           };
-          if (resolvedStorage) {
-            migPayload.targetstorage = resolvedStorage;
-          }
+          if (resolvedStorage) migPayload.targetstorage = resolvedStorage;
           const migRes = await this.client.post(`/nodes/${sourceNode}/qemu/${vmid}/migrate`, migPayload);
-          await this.waitForTask(sourceNode, migRes.data?.data);
+          await this.waitForTask(sourceNode, migRes.data?.data, DEFAULT_LONG_TASK_TIMEOUT_MS, shouldCancel);
           actualNode = targetNode;
         } catch (migErr: any) {
           console.warn(
-            `[ProxmoxService] VM offline migration ${sourceNode} -> ${targetNode} failed (${extractProxmoxError(migErr)}); continuing on ${sourceNode}.`
+            `[ProxmoxService] VM offline migration ${sourceNode} -> ${targetNode} failed (${extractProxmoxError(
+              migErr
+            )}); continuing on ${sourceNode}.`
           );
           actualNode = sourceNode;
         }
       }
     }
 
-    // 2. Inspect cloned VM config to safely configure Cores, RAM, Cloud-Init DHCP, and primary Disk
+    // 2. Apply Hardware, Cloud-Init DHCP & Disk Size
+    emit(`2/5 Duke aplikuar CPU/RAM, diskun dhe konfigurimin Cloud-Init për VM ${vmid}...`);
     let vmCfg: Record<string, any> = {};
     try {
       const cfgRes = await this.client.get(`/nodes/${actualNode}/qemu/${vmid}/config`);
@@ -879,7 +1099,6 @@ export class ProxmoxService {
     }
 
     if (Object.keys(configPayload).length > 0) {
-      console.log(`[ProxmoxService] Applying hardware config on VM ${vmid} (${actualNode}):`, configPayload);
       try {
         await this.client.put(`/nodes/${actualNode}/qemu/${vmid}/config`, configPayload);
       } catch (cfgErr: any) {
@@ -887,7 +1106,6 @@ export class ProxmoxService {
       }
     }
 
-    // 3. Apply Disk Size if larger than cloned template primary disk
     if (specs.diskGB && specs.diskGB > 0) {
       const candidateKeys = [vmCfg.bootdisk, 'scsi0', 'virtio0', 'sata0', 'ide0'].filter(Boolean) as string[];
       const diskKey = candidateKeys.find((k) => typeof vmCfg[k] === 'string' && !vmCfg[k].includes('media=cdrom'));
@@ -895,13 +1113,12 @@ export class ProxmoxService {
         const currentGB = parseDiskSizeGB(vmCfg[diskKey]);
         if (specs.diskGB > currentGB) {
           try {
-            console.log(`[ProxmoxService] Resizing VM ${vmid} ${diskKey} from ${currentGB}G to ${specs.diskGB}G`);
             const resizeRes = await this.client.put(`/nodes/${actualNode}/qemu/${vmid}/resize`, {
               disk: diskKey,
               size: `${specs.diskGB}G`,
             });
             if (resizeRes.data?.data) {
-              await this.waitForTask(actualNode, resizeRes.data.data);
+              await this.waitForTask(actualNode, resizeRes.data.data, 15 * 60 * 1000, shouldCancel);
             }
           } catch (resizeErr: any) {
             console.warn(`[ProxmoxService] VM disk resize skipped on ${vmid}:`, extractProxmoxError(resizeErr));
@@ -910,13 +1127,20 @@ export class ProxmoxService {
       }
     }
 
-    // 4. Start the VM
-    console.log(`[ProxmoxService] Starting QEMU VM ${vmid} on ${actualNode}...`);
-    const startRes = await this.client.post(`/nodes/${actualNode}/qemu/${vmid}/status/start`);
-    await this.waitForTask(actualNode, startRes.data?.data);
+    // 3. Start VM & verify running
+    emit(`3/5 Duke nisur (START) makinën virtuale VM ${vmid} në nyjen ${actualNode}...`);
+    await this.ensureGuestStarted(actualNode, vmid, 'qemu', shouldCancel);
 
-    // 5. Poll for IP via QEMU Guest Agent
-    const ipAddress = await this.pollVmIp(actualNode, vmid);
+    // 4. Register in Proxmox High Availability (HA: vm:<vmid>, state=started)
+    let haResult: { haEnabled: boolean; haError?: string } = { haEnabled: false };
+    if (specs.enableHa !== false) {
+      emit(`4/5 Duke aktivizuar Proxmox High Availability (HA) për vm:${vmid}...`);
+      haResult = await this.ensureHaResource(vmid, 'qemu', 'started');
+    }
+
+    // 5. Poll for IP via QEMU Guest Agent (generous wait for slow servers)
+    emit(`5/5 Duke zbuluar adresën IP të VM ${vmid} (QEMU Guest Agent)...`);
+    const ipAddress = await this.pollVmIp(actualNode, vmid, 24);
 
     return {
       vmid,
@@ -924,20 +1148,24 @@ export class ProxmoxService {
       ipAddress,
       status: 'RUNNING',
       hostname: safeName,
+      haEnabled: haResult.haEnabled,
+      haError: haResult.haError ?? null,
     };
   }
 
   /**
-   * Stop and completely purge LXC container and its disks from Proxmox storage
+   * Detach from HA, stop, and completely purge LXC container and its disks from Proxmox storage
    */
   async destroyLxc(node: string, vmid: number): Promise<void> {
     const location = await this.findGuestLocation(vmid);
     const targetNode = location?.node || node || this.config.defaultNode;
-    console.log(`[ProxmoxService] Stopping and purging LXC CT ${vmid} on node ${targetNode}...`);
+    console.log(`[ProxmoxService] Removing HA, stopping & purging LXC CT ${vmid} on ${targetNode}...`);
+
+    await this.removeHaResource(vmid, 'lxc');
 
     try {
       const stopRes = await this.client.post(`/nodes/${targetNode}/lxc/${vmid}/status/stop`);
-      await this.waitForTask(targetNode, stopRes.data?.data, 30000);
+      await this.waitForTask(targetNode, stopRes.data?.data, 120000);
     } catch {
       // Already stopped or missing
     }
@@ -945,7 +1173,7 @@ export class ProxmoxService {
     try {
       const delRes = await this.client.delete(`/nodes/${targetNode}/lxc/${vmid}?purge=1&force=1`);
       if (delRes.data?.data) {
-        await this.waitForTask(targetNode, delRes.data.data, 60000);
+        await this.waitForTask(targetNode, delRes.data.data, 10 * 60 * 1000);
       }
     } catch (err: any) {
       console.warn(`[ProxmoxService] Delete LXC ${vmid} warning:`, extractProxmoxError(err));
@@ -953,16 +1181,18 @@ export class ProxmoxService {
   }
 
   /**
-   * Stop and completely purge QEMU VM and its disks from Proxmox storage
+   * Detach from HA, stop, and completely purge QEMU VM and its disks from Proxmox storage
    */
   async destroyVm(node: string, vmid: number): Promise<void> {
     const location = await this.findGuestLocation(vmid);
     const targetNode = location?.node || node || this.config.defaultNode;
-    console.log(`[ProxmoxService] Stopping and purging QEMU VM ${vmid} on node ${targetNode}...`);
+    console.log(`[ProxmoxService] Removing HA, stopping & purging QEMU VM ${vmid} on ${targetNode}...`);
+
+    await this.removeHaResource(vmid, 'qemu');
 
     try {
       const stopRes = await this.client.post(`/nodes/${targetNode}/qemu/${vmid}/status/stop`);
-      await this.waitForTask(targetNode, stopRes.data?.data, 45000);
+      await this.waitForTask(targetNode, stopRes.data?.data, 120000);
     } catch {
       // Already stopped or missing
     }
@@ -972,21 +1202,18 @@ export class ProxmoxService {
         `/nodes/${targetNode}/qemu/${vmid}?purge=1&destroy-unreferenced-disks=1`
       );
       if (delRes.data?.data) {
-        await this.waitForTask(targetNode, delRes.data.data, 60000);
+        await this.waitForTask(targetNode, delRes.data.data, 10 * 60 * 1000);
       }
     } catch (err: any) {
       console.warn(`[ProxmoxService] Delete VM ${vmid} warning:`, extractProxmoxError(err));
     }
   }
 
-  /**
-   * Poll LXC network interfaces to retrieve IPv4 address (handles both Proxmox inet & ip-addresses formats)
-   */
   async pollLxcIp(
     node: string,
     vmid: number,
-    maxAttempts = 18,
-    intervalMs = 1500
+    maxAttempts = 24,
+    intervalMs = 2000
   ): Promise<string | undefined> {
     for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, intervalMs));
@@ -1024,10 +1251,7 @@ export class ProxmoxService {
     return undefined;
   }
 
-  /**
-   * Poll QEMU Guest Agent network interfaces
-   */
-  async pollVmIp(node: string, vmid: number, maxAttempts = 16): Promise<string | undefined> {
+  async pollVmIp(node: string, vmid: number, maxAttempts = 24): Promise<string | undefined> {
     for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, 2500));
       try {
@@ -1058,8 +1282,53 @@ export class ProxmoxService {
   }
 
   /**
-   * Get resource list / nodes status in Proxmox cluster
+   * Inspect live status, IP, and HA membership of a Proxmox guest (used for status recovery & reconciliation)
    */
+  async inspectGuestRuntimeState(vmid: number): Promise<{
+    exists: boolean;
+    vmid: number;
+    node?: string;
+    type?: 'lxc' | 'qemu';
+    status?: string;
+    locked?: boolean;
+    lock?: string;
+    ipAddress?: string;
+    haManaged?: boolean;
+    haState?: string;
+  }> {
+    const location = await this.findGuestLocation(vmid);
+    if (!location) {
+      return { exists: false, vmid };
+    }
+
+    const apiKind = location.type === 'qemu' ? 'qemu' : 'lxc';
+    const sid = location.type === 'qemu' ? `vm:${vmid}` : `ct:${vmid}`;
+    const [haRes, cfgRes, ipAddress] = await Promise.all([
+      this.client.get(`/cluster/ha/resources/${encodeURIComponent(sid)}`).catch(() => null),
+      this.client.get(`/nodes/${location.node}/${apiKind}/${vmid}/config`).catch(() => null),
+      location.status === 'running'
+        ? location.type === 'qemu'
+          ? this.pollVmIp(location.node, vmid, 1)
+          : this.pollLxcIp(location.node, vmid, 1, 200)
+        : Promise.resolve(undefined),
+    ]);
+
+    const haData = haRes?.data?.data;
+    const lock = cfgRes?.data?.data?.lock ? String(cfgRes.data.data.lock) : undefined;
+    return {
+      exists: true,
+      vmid,
+      node: location.node,
+      type: location.type,
+      status: location.status,
+      locked: Boolean(lock),
+      lock,
+      ipAddress,
+      haManaged: Boolean(haData),
+      haState: haData?.state,
+    };
+  }
+
   async getClusterNodes(strict = false): Promise<any[]> {
     try {
       const res = await this.client.get('/nodes');
@@ -1078,10 +1347,6 @@ export class ProxmoxService {
     }
   }
 
-  /**
-   * Get detailed real-time telemetry per cluster node (CPU, RAM, Disk, active guests).
-   * Throws when Proxmox API is unreachable/unauthenticated so Core-Backend sees real error state.
-   */
   async getClusterNodeMetrics(): Promise<ProxmoxNodeMetrics[]> {
     const [nodesRaw, resourcesRes] = await Promise.all([
       this.getClusterNodes(true),
@@ -1125,9 +1390,6 @@ export class ProxmoxService {
     });
   }
 
-  /**
-   * Auto-discover all available templates and candidate source machines in Proxmox (LXC CTs & QEMU VMs)
-   */
   async getTemplates(): Promise<any[]> {
     try {
       const res = await this.client.get('/cluster/resources?type=vm');
@@ -1167,9 +1429,6 @@ export class ProxmoxService {
     }
   }
 
-  /**
-   * Auto-discover all available storages across the Proxmox cluster
-   */
   async getStorages(): Promise<any[]> {
     try {
       const res = await this.client.get('/storage');
