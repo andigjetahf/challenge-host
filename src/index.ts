@@ -1,17 +1,70 @@
-import express, { Request, Response } from 'express';
-import cors from 'cors';
+import express, { NextFunction, Request, Response } from 'express';
 import dotenv from 'dotenv';
-import { randomUUID } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
 import { ProxmoxService, ProvisionResult } from './proxmox.service';
 import { DockerService } from './docker.service';
+import { waitForServiceReady } from './readiness';
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5050;
+const CHALLENGE_HOST_SECRET = process.env.CHALLENGE_HOST_SECRET?.trim() || '';
 
-app.use(cors());
+if (!CHALLENGE_HOST_SECRET) {
+  console.warn(
+    '[SECURITY_AUDIT] CHALLENGE_HOST_SECRET is not set — all /api/* requests will be rejected until configured.'
+  );
+}
+
 app.use(express.json());
+
+function constantTimeSecretMatch(provided: string, expected: string): boolean {
+  const bufA = Buffer.from(provided, 'utf8');
+  const bufB = Buffer.from(expected, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (!CHALLENGE_HOST_SECRET) {
+    res.status(503).json({ error: 'ChallengeHost internal authentication secret is not configured' });
+    return;
+  }
+
+  const headerVal = req.headers['x-internal-secret'];
+  const provided = typeof headerVal === 'string' ? headerVal.trim() : '';
+
+  if (!provided) {
+    console.warn(
+      `[SECURITY_AUDIT] ${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        event: 'CHALLENGE_HOST_MISSING_SECRET',
+        path: req.originalUrl,
+        method: req.method,
+        ip: req.ip,
+      })}`
+    );
+    res.status(401).json({ error: 'Missing internal authentication secret' });
+    return;
+  }
+
+  if (!constantTimeSecretMatch(provided, CHALLENGE_HOST_SECRET)) {
+    console.warn(
+      `[SECURITY_AUDIT] ${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        event: 'CHALLENGE_HOST_INVALID_SECRET',
+        path: req.originalUrl,
+        method: req.method,
+        ip: req.ip,
+      })}`
+    );
+    res.status(403).json({ error: 'Invalid internal authentication secret' });
+    return;
+  }
+
+  next();
+});
 
 // Proxmox Service Instance
 const proxmox = new ProxmoxService({
@@ -224,7 +277,7 @@ app.get('/api/storages', async (_req: Request, res: Response) => {
  */
 app.post('/api/provision/async', async (req: Request, res: Response) => {
   try {
-    const { username, challenge } = req.body;
+    const { username, challenge, envVars } = req.body;
     if (!challenge) {
       res.status(400).json({ error: 'Missing challenge specification' });
       return;
@@ -258,7 +311,7 @@ app.post('/api/provision/async', async (req: Request, res: Response) => {
     const job: ProvisionJob = {
       jobId,
       status: 'PROVISIONING',
-      stage: `Duke filluar klonimin e Template ${templateId} (${prep.sourceNode}) -> VMID ${prep.vmid} në ${prep.targetNode}...`,
+      stage: `1/6 Duke filluar klonimin e Template ${templateId} (${prep.sourceNode}) -> VMID ${prep.vmid} në ${prep.targetNode}...`,
       runtimeType,
       vmid: prep.vmid,
       proxmoxNode: prep.targetNode,
@@ -282,6 +335,9 @@ app.post('/api/provision/async', async (req: Request, res: Response) => {
           storagePool: challenge.storagePool || 'local-lvm',
           sourceNode: challenge.templateNode || prep.sourceNode,
           enableHa: true,
+          internalPort,
+          connectionType: challenge.connectionType || 'HTTP',
+          envVars: envVars && typeof envVars === 'object' ? envVars : undefined,
           onProgress: (stageMsg: string) => {
             job.stage = stageMsg;
             job.updatedAt = Date.now();
@@ -331,8 +387,8 @@ app.post('/api/provision/async', async (req: Request, res: Response) => {
         job.result = formatted;
         job.status = 'COMPLETED';
         job.stage = formatted.haEnabled
-          ? `Gati! Makina VMID ${formatted.vmid} u startua dhe u aktivizua në HA.`
-          : `Gati! Makina VMID ${formatted.vmid} u startua.`;
+          ? `6/6 Online! Makina VMID ${formatted.vmid} u startua dhe u aktivizua në HA.`
+          : `6/6 Online! Makina VMID ${formatted.vmid} u startua.`;
         job.updatedAt = Date.now();
       } catch (err: any) {
         const detail =
@@ -480,7 +536,7 @@ app.post('/api/guests/:vmid/ensure-start-ha', async (req: Request, res: Response
  */
 app.post('/api/provision', async (req: Request, res: Response) => {
   try {
-    const { username, challenge } = req.body;
+    const { username, challenge, envVars } = req.body;
 
     if (!challenge) {
       res.status(400).json({ error: 'Missing challenge specification' });
@@ -497,6 +553,8 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     );
 
     if (runtimeType === 'PROXMOX_CT') {
+      const internalPort =
+        challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 3000);
       const result = await proxmox.provisionLxc(targetNode, templateId, containerName, {
         cores: challenge.cpuCores || 1,
         memoryMB: challenge.ramMB || 1024,
@@ -504,6 +562,8 @@ app.post('/api/provision', async (req: Request, res: Response) => {
         storagePool: challenge.storagePool || 'local-lvm',
         sourceNode: challenge.templateNode || undefined,
         enableHa: true,
+        internalPort,
+        connectionType: challenge.connectionType || 'HTTP',
       });
 
       res
@@ -513,6 +573,8 @@ app.post('/api/provision', async (req: Request, res: Response) => {
     }
 
     if (runtimeType === 'PROXMOX_VM') {
+      const internalPort =
+        challenge.internalPort || (challenge.connectionType === 'SSH' ? 22 : 80);
       const result = await proxmox.provisionVm(targetNode, templateId, containerName, {
         cores: challenge.cpuCores || 2,
         memoryMB: challenge.ramMB || 2048,
@@ -520,6 +582,8 @@ app.post('/api/provision', async (req: Request, res: Response) => {
         storagePool: challenge.storagePool || 'local-lvm',
         sourceNode: challenge.templateNode || undefined,
         enableHa: true,
+        internalPort,
+        connectionType: challenge.connectionType || 'HTTP',
       });
 
       res
@@ -540,7 +604,18 @@ app.post('/api/provision', async (req: Request, res: Response) => {
       memoryLimitMB: challenge.ramMB || 512,
       cpuQuota: (challenge.cpuCores || 1) * 50000,
       hostIp: vm5Ip,
+      envVars: envVars && typeof envVars === 'object' ? envVars : undefined,
     });
+
+    await waitForServiceReady({
+      targets: [
+        { host: containerName, port: internalPort },
+        { host: vm5Ip, port: dockerResult.hostPort },
+      ],
+      connectionType: challenge.connectionType || 'HTTP',
+      timeoutMs: 25_000,
+      intervalMs: 1000,
+    }).catch(() => false);
 
     res.status(200).json({
       success: true,
@@ -603,6 +678,49 @@ app.post('/api/deprovision', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[ChallengeHoste] Deprovision error:', err?.message || err);
     res.status(500).json({ error: 'Failed to deprovision instance', details: err?.message });
+  }
+});
+
+/**
+ * Verification Command Execution Endpoints (Method 2 AUTO_CHECK: EXEC_COMMAND)
+ */
+app.post('/api/docker/:containerId/exec', async (req: Request, res: Response) => {
+  try {
+    const { containerId } = req.params;
+    const { command, timeoutMs } = req.body as { command?: string; timeoutMs?: number };
+    if (!containerId || !command || !String(command).trim()) {
+      res.status(400).json({ error: 'Missing containerId or command' });
+      return;
+    }
+    const result = await docker.execCommand(
+      containerId,
+      String(command),
+      typeof timeoutMs === 'number' ? Math.min(20000, Math.max(1000, timeoutMs)) : 10000
+    );
+    res.status(200).json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to execute verification command in Docker container', details: err?.message });
+  }
+});
+
+app.post('/api/guests/:vmid/exec', async (req: Request, res: Response) => {
+  try {
+    const vmid = parseInt(req.params.vmid, 10);
+    const { command, timeoutMs } = req.body as { command?: string; timeoutMs?: number };
+    if (isNaN(vmid) || !command || !String(command).trim()) {
+      res.status(400).json({ error: 'Missing valid vmid or command' });
+      return;
+    }
+    const result = await proxmox.execVmCommand(
+      vmid,
+      String(command),
+      typeof timeoutMs === 'number' ? Math.min(25000, Math.max(1000, timeoutMs)) : 12000
+    );
+    res.status(200).json(result);
+  } catch (err: any) {
+    const msg = err?.message || 'Failed to execute verification command in VM';
+    const statusCode = msg.includes('vetëm për QEMU VM') ? 400 : 500;
+    res.status(statusCode).json({ error: msg, details: msg });
   }
 });
 

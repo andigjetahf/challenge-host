@@ -1,5 +1,6 @@
 import axios, { AxiosInstance, InternalAxiosRequestConfig } from 'axios';
 import https from 'https';
+import { waitForServiceReady } from './readiness';
 
 export interface ProxmoxConfig {
   baseUrl: string; // e.g. https://192.168.200.201:8006/api2/json
@@ -20,6 +21,9 @@ export interface HardwareSpecs {
   storagePool?: string;
   sourceNode?: string | null;
   enableHa?: boolean;
+  internalPort?: number;
+  connectionType?: string;
+  envVars?: Record<string, string>;
   onProgress?: (stage: string) => void;
 }
 
@@ -63,6 +67,10 @@ interface RetriableAxiosConfig extends InternalAxiosRequestConfig {
 // Low-performance / NFS Proxmox cloning can take 25-45+ min; allow 60 min by default
 const DEFAULT_LONG_TASK_TIMEOUT_MS = parseInt(
   process.env.PROXMOX_TASK_TIMEOUT_MS || String(60 * 60 * 1000),
+  10
+);
+const DEFAULT_READINESS_TIMEOUT_MS = parseInt(
+  process.env.PROXMOX_READINESS_TIMEOUT_MS || '90000',
   10
 );
 
@@ -776,7 +784,7 @@ export class ProxmoxService {
     );
 
     emit(
-      `1/5 Duke klonuar LXC CT ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
+      `1/6 Duke klonuar LXC CT ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
         resolvedStorage || 'default'
       })...`
     );
@@ -858,7 +866,7 @@ export class ProxmoxService {
     }
 
     // 2. Apply Hardware Specs & Bridge/DHCP network
-    emit(`2/5 Duke aplikuar CPU/RAM, diskun dhe rrjetin (DHCP) për CT ${vmid} në ${actualNode}...`);
+    emit(`2/6 Duke aplikuar CPU/RAM, diskun dhe rrjetin (DHCP) për CT ${vmid} në ${actualNode}...`);
     let currentCfg: Record<string, any> = {};
     try {
       const cfgRes = await this.client.get(`/nodes/${actualNode}/lxc/${vmid}/config`);
@@ -911,18 +919,18 @@ export class ProxmoxService {
     }
 
     // 3. Start the container & confirm it is RUNNING
-    emit(`3/5 Duke nisur (START) kontejnerin CT ${vmid} në nyjen ${actualNode}...`);
+    emit(`3/6 Duke nisur (START) kontejnerin CT ${vmid} në nyjen ${actualNode}...`);
     await this.ensureGuestStarted(actualNode, vmid, 'lxc', shouldCancel);
 
     // 4. Register in Proxmox High Availability (HA: ct:<vmid>, state=started)
     let haResult: { haEnabled: boolean; haError?: string } = { haEnabled: false };
     if (specs.enableHa !== false) {
-      emit(`4/5 Duke aktivizuar Proxmox High Availability (HA) për ct:${vmid}...`);
+      emit(`4/6 Duke aktivizuar Proxmox High Availability (HA) për ct:${vmid}...`);
       haResult = await this.ensureHaResource(vmid, 'lxc', 'started');
     }
 
     // 5. Poll for DHCP IPv4 address (generous wait for slower servers)
-    emit(`5/5 Duke zbuluar adresën IP të CT ${vmid} (DHCP / Rrjeti ${resolvedBridge})...`);
+    emit(`5/6 Duke zbuluar adresën IP të CT ${vmid} (DHCP / Rrjeti ${resolvedBridge})...`);
     let ipAddress = await this.pollLxcIp(actualNode, vmid, 24, 2000);
 
     // Static IP pool fallback ONLY if DHCP yielded no IP after polling
@@ -942,6 +950,9 @@ export class ProxmoxService {
         }
       }
     }
+
+    // 6. Wait for guest service port to accept connections before marking ready
+    await this.verifyGuestPortReadiness(ipAddress, specs, 3000, emit, shouldCancel);
 
     return {
       vmid,
@@ -995,7 +1006,7 @@ export class ProxmoxService {
     );
 
     emit(
-      `1/5 Duke klonuar QEMU VM ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
+      `1/6 Duke klonuar QEMU VM ${templateId} (${sourceNode}) -> VMID ${vmid} në nyjen ${targetNode} (storage: ${
         resolvedStorage || 'default'
       })...`
     );
@@ -1080,7 +1091,7 @@ export class ProxmoxService {
     }
 
     // 2. Apply Hardware, Cloud-Init DHCP & Disk Size
-    emit(`2/5 Duke aplikuar CPU/RAM, diskun dhe konfigurimin Cloud-Init për VM ${vmid}...`);
+    emit(`2/6 Duke aplikuar CPU/RAM, diskun dhe konfigurimin Cloud-Init për VM ${vmid}...`);
     let vmCfg: Record<string, any> = {};
     try {
       const cfgRes = await this.client.get(`/nodes/${actualNode}/qemu/${vmid}/config`);
@@ -1128,19 +1139,26 @@ export class ProxmoxService {
     }
 
     // 3. Start VM & verify running
-    emit(`3/5 Duke nisur (START) makinën virtuale VM ${vmid} në nyjen ${actualNode}...`);
+    emit(`3/6 Duke nisur (START) makinën virtuale VM ${vmid} në nyjen ${actualNode}...`);
     await this.ensureGuestStarted(actualNode, vmid, 'qemu', shouldCancel);
 
     // 4. Register in Proxmox High Availability (HA: vm:<vmid>, state=started)
     let haResult: { haEnabled: boolean; haError?: string } = { haEnabled: false };
     if (specs.enableHa !== false) {
-      emit(`4/5 Duke aktivizuar Proxmox High Availability (HA) për vm:${vmid}...`);
+      emit(`4/6 Duke aktivizuar Proxmox High Availability (HA) për vm:${vmid}...`);
       haResult = await this.ensureHaResource(vmid, 'qemu', 'started');
     }
 
     // 5. Poll for IP via QEMU Guest Agent (generous wait for slow servers)
-    emit(`5/5 Duke zbuluar adresën IP të VM ${vmid} (QEMU Guest Agent)...`);
+    emit(`5/6 Duke zbuluar adresën IP të VM ${vmid} (QEMU Guest Agent)...`);
     const ipAddress = await this.pollVmIp(actualNode, vmid, 24);
+
+    if (specs.envVars && Object.keys(specs.envVars).length > 0) {
+      await this.tryWriteGuestVerificationEnv(actualNode, vmid, specs.envVars).catch(() => null);
+    }
+
+    // 6. Wait for guest service port to accept connections before marking ready
+    await this.verifyGuestPortReadiness(ipAddress, specs, 80, emit, shouldCancel);
 
     return {
       vmid,
@@ -1151,6 +1169,39 @@ export class ProxmoxService {
       haEnabled: haResult.haEnabled,
       haError: haResult.haError ?? null,
     };
+  }
+
+  private async verifyGuestPortReadiness(
+    ipAddress: string | undefined,
+    specs: HardwareSpecs,
+    defaultPort: number,
+    emit: (msg: string) => void,
+    shouldCancel?: () => boolean
+  ): Promise<void> {
+    const connType = (specs.connectionType || 'HTTP').toUpperCase();
+    const targetPort = specs.internalPort || (connType === 'SSH' ? 22 : defaultPort);
+    if (!ipAddress) {
+      emit(`6/6 Online për pak — duke përgatitur publikimin dhe verifikimin e shërbimit...`);
+      return;
+    }
+
+    emit(
+      `6/6 Online për pak — duke verifikuar shërbimin (${ipAddress}:${targetPort}, ${connType})...`
+    );
+
+    const ready = await waitForServiceReady({
+      targets: [{ host: ipAddress, port: targetPort }],
+      connectionType: connType,
+      timeoutMs: DEFAULT_READINESS_TIMEOUT_MS,
+      intervalMs: 2000,
+      shouldCancel,
+    });
+
+    if (!ready) {
+      console.warn(
+        `[ProxmoxService] Guest readiness probe timed out after ${DEFAULT_READINESS_TIMEOUT_MS}ms for ${ipAddress}:${targetPort}; handing off to Core-Backend.`
+      );
+    }
   }
 
   /**
@@ -1447,5 +1498,91 @@ export class ProxmoxService {
         { storage: 'local', type: 'dir', shared: false },
       ];
     }
+  }
+
+  /**
+   * Best-effort write of verification env file (/etc/ctf-verify.env) inside QEMU VM via Guest Agent.
+   * Non-fatal if QEMU Guest Agent is not installed or disables file-write.
+   */
+  async tryWriteGuestVerificationEnv(
+    node: string,
+    vmid: number,
+    envVars: Record<string, string>
+  ): Promise<void> {
+    const lines = Object.entries(envVars)
+      .filter(([k, v]) => /^[A-Z0-9_]+$/.test(k) && v !== undefined && v !== null)
+      .map(([k, v]) => `${k}=${String(v).replace(/[\r\n]/g, '')}`)
+      .join('\n');
+    if (!lines) return;
+
+    try {
+      await this.client.post(`/nodes/${node}/qemu/${vmid}/agent/file-write`, {
+        file: '/etc/ctf-verify.env',
+        content: `${lines}\n`,
+      });
+    } catch {
+      // Best-effort only
+    }
+  }
+
+  /**
+   * Execute a verification command inside a running QEMU VM via QEMU Guest Agent.
+   */
+  async execVmCommand(
+    vmid: number,
+    command: string,
+    timeoutMs = 12000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const loc = await this.findGuestLocation(vmid);
+    if (!loc) {
+      throw new Error(`Makina VMID ${vmid} nuk u gjet në klaster.`);
+    }
+    if (loc.type !== 'qemu') {
+      throw new Error(
+        'Ekzekutimi i komandës via Proxmox API mbështetet vetëm për QEMU VM (me qemu-guest-agent). Për LXC përdorni Kontroll HTTP/API ose Webhook.'
+      );
+    }
+
+    let pid: number | undefined;
+    try {
+      const execRes = await this.client.post(`/nodes/${loc.node}/qemu/${vmid}/agent/exec`, {
+        command: ['/bin/sh', '-c', command],
+      });
+      pid = Number(execRes.data?.data?.pid);
+    } catch (err: any) {
+      const msg = extractProxmoxError(err);
+      if (err?.response?.status === 400 && msg.toLowerCase().includes('command')) {
+        const legacyRes = await this.client.post(`/nodes/${loc.node}/qemu/${vmid}/agent/exec`, {
+          command: '/bin/sh',
+          'input-data': `${command}\n`,
+        });
+        pid = Number(legacyRes.data?.data?.pid);
+      } else {
+        throw new Error(`Dështoi QEMU Guest Agent exec: ${msg}`);
+      }
+    }
+
+    if (!pid || isNaN(pid)) {
+      throw new Error('QEMU Guest Agent nuk ktheu PID të vlefshëm.');
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 400));
+      const statusRes = await this.client.get(
+        `/nodes/${loc.node}/qemu/${vmid}/agent/exec-status`,
+        { params: { pid } }
+      );
+      const st = statusRes.data?.data;
+      if (st && Number(st.exited) === 1) {
+        return {
+          exitCode: typeof st.exitcode === 'number' ? st.exitcode : -1,
+          stdout: typeof st['out-data'] === 'string' ? st['out-data'].slice(0, 4000) : '',
+          stderr: typeof st['err-data'] === 'string' ? st['err-data'].slice(0, 2000) : '',
+        };
+      }
+    }
+
+    throw new Error(`Komanda e verifikimit në VM ${vmid} kaloi limitin kohor (${timeoutMs}ms).`);
   }
 }

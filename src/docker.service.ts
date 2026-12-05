@@ -1,5 +1,6 @@
 import Docker from 'dockerode';
 import * as net from 'net';
+import { PassThrough } from 'stream';
 
 export interface DockerSpawnOptions {
   image: string;
@@ -11,6 +12,7 @@ export interface DockerSpawnOptions {
   cpuQuota?: number;
   memoryLimitMB?: number;
   hostIp?: string;
+  envVars?: Record<string, string>;
 }
 
 export class DockerService {
@@ -114,9 +116,16 @@ export class DockerService {
       'traefik.docker.network': traefikNetwork,
     };
 
+    const envList = opts.envVars
+      ? Object.entries(opts.envVars)
+          .filter(([k, v]) => k && v !== undefined && v !== null)
+          .map(([k, v]) => `${k}=${v}`)
+      : undefined;
+
     const container = await this.docker.createContainer({
       Image: image,
       name: containerName,
+      ...(envList && envList.length > 0 ? { Env: envList } : {}),
       Labels: labels,
       ExposedPorts: {
         [`${internalPort}/tcp`]: {},
@@ -158,5 +167,71 @@ export class DockerService {
         console.warn(`[DockerService] Error destroying container ${containerIdOrName}:`, err?.message);
       }
     }
+  }
+
+  async execCommand(
+    containerIdOrName: string,
+    command: string,
+    timeoutMs = 10000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const container = this.docker.getContainer(containerIdOrName);
+    const info = await container.inspect();
+    const isTty = Boolean(info?.Config?.Tty);
+
+    const exec = await container.exec({
+      Cmd: ['/bin/sh', '-c', command],
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: isTty,
+    });
+
+    const stream = await exec.start({ hijack: true, stdin: false });
+
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try {
+          (stream as any).destroy?.();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`Docker exec timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      const finish = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+
+      stream.on('error', (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+
+      if (isTty) {
+        stream.on('data', (chunk: Buffer) => outChunks.push(Buffer.from(chunk)));
+        stream.on('end', finish);
+        stream.on('close', finish);
+      } else {
+        const outStream = new PassThrough();
+        const errStream = new PassThrough();
+        outStream.on('data', (chunk: Buffer) => outChunks.push(Buffer.from(chunk)));
+        errStream.on('data', (chunk: Buffer) => errChunks.push(Buffer.from(chunk)));
+        (this.docker as any).modem.demuxStream(stream, outStream, errStream);
+        stream.on('end', finish);
+        stream.on('close', finish);
+      }
+    });
+
+    const inspectData = await exec.inspect();
+    const exitCode = typeof inspectData.ExitCode === 'number' ? inspectData.ExitCode : -1;
+
+    return {
+      exitCode,
+      stdout: Buffer.concat(outChunks).toString('utf8').slice(0, 4000),
+      stderr: Buffer.concat(errChunks).toString('utf8').slice(0, 2000),
+    };
   }
 }
