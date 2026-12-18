@@ -49,8 +49,16 @@ echo "y" | ufw enable || true
 echo "[+] Pre-pulling OWASP Juice Shop target image..."
 docker pull bkimminich/juice-shop:v16.0.0
 
+# 4. Ensure .env exists before starting Docker Compose
+if [ ! -f .env ] && [ -f .env.example ]; then
+  cp .env.example .env
+  echo "[!] Created challenge-host/.env from .env.example — edit secrets (CHALLENGE_HOST_SECRET, PROXMOX_*) before starting."
+fi
+
 echo "=========================================================="
 echo " VM 5 Setup Complete!"
-echo " Next: Start Traefik and Socket Proxy with 'docker compose up -d'"
+echo " Next:"
+echo "   1. Verify challenge-host/.env (no CHANGE_ME placeholders)"
+echo "   2. Start Traefik, Orchestrator, and Socket Proxy: 'docker compose up -d --build'"
 echo "=========================================================="
 
