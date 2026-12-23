@@ -103,7 +103,8 @@ async function probeSingleTarget(target: ProbeTarget, mode: string): Promise<boo
 
 /**
  * Polls target host/port pairs until the guest application is actively listening
- * (or until timeoutMs / cancellation). Never throws on timeout so long clones aren't wasted.
+ * (returns false on timeout rather than throwing so slow-booting labs still hand off to Core-Backend;
+ * only explicit cancellation throws).
  */
 export async function waitForServiceReady(opts: ReadinessProbeOptions): Promise<boolean> {
   const targets = opts.targets
